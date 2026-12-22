@@ -17,6 +17,7 @@ logger = logging.getLogger(__name__)
 def build_lifespan(
     service_name: str,
     on_startup: Callable[[FastAPI], Awaitable[None]] | None = None,
+    on_shutdown: Callable[[FastAPI], Awaitable[None]] | None = None,
 ):
     """Return a FastAPI lifespan context manager that owns Postgres and Redis clients."""
 
@@ -44,6 +45,8 @@ def build_lifespan(
         try:
             yield
         finally:
+            if on_shutdown is not None:
+                await on_shutdown(app)
             await close_redis_client(app.state.redis)
             await close_db_pool(app.state.db_pool)
 
