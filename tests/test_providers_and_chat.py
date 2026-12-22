@@ -191,7 +191,20 @@ async def test_openai_compat_error_mapping_and_field_stripping() -> None:
                 await gemini.complete(
                     {
                         "model": "gemini-3.8-flash",
-                        "messages": [{"role": "user", "content": "hi"}],
+                        "messages": [
+                            {"role": "user", "content": "hi"},
+                            {
+                                "role": "assistant",
+                                "tool_calls": [
+                                    {
+                                        "id": "call_1",
+                                        "type": "function",
+                                        "function": {"name": "get_weather", "arguments": "{}"},
+                                    }
+                                ],
+                            },
+                            {"role": "tool", "tool_call_id": "call_1", "content": "29C"},
+                        ],
                         "seed": 42,
                         "parallel_tool_calls": False,
                     },
@@ -202,6 +215,10 @@ async def test_openai_compat_error_mapping_and_field_stripping() -> None:
             sent_gemini = json.loads(gemini_route.calls[0].request.content)
             assert "seed" not in sent_gemini
             assert "parallel_tool_calls" not in sent_gemini
+            assert (
+                sent_gemini["messages"][1]["tool_calls"][0]["extra_content"]["google"]["thought_signature"]
+                == "skip_thought_signature_validator"
+            )
 
             openrouter = OpenAICompatProvider("openrouter", "test-or", client)
             with pytest.raises(ProviderError) as exc_timeout:

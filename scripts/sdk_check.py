@@ -60,7 +60,7 @@ def _check_plain(client: OpenAI, model_id: str) -> None:
     resp = client.chat.completions.create(
         model=model_id,
         messages=[{"role": "user", "content": "Reply with one short word: OK"}],
-        max_tokens=32,
+        max_tokens=1024,
     )
     content = (resp.choices[0].message.content or "").strip()
     assert content, "Empty plain completion content"
@@ -70,10 +70,10 @@ def _check_plain(client: OpenAI, model_id: str) -> None:
 def _check_stream(client: OpenAI, model_id: str) -> None:
     stream = client.chat.completions.create(
         model=model_id,
-        messages=[{"role": "user", "content": "Count 1 2 3."}],
+        messages=[{"role": "user", "content": "Count 1 2 3. Reply directly."}],
         stream=True,
         stream_options={"include_usage": True},
-        max_tokens=64,
+        max_tokens=1024,
     )
     ids: set[str] = set()
     parts: list[str] = []
@@ -100,7 +100,7 @@ def _check_tool_loop(client: OpenAI, model_id: str) -> None:
         messages=messages,
         tools=[GET_WEATHER_TOOL],
         tool_choice="auto",
-        max_tokens=128,
+        max_tokens=1024,
     )
     msg1 = turn1.choices[0].message
     assert msg1.tool_calls, f"Model {model_id} did not emit tool_calls"
@@ -138,7 +138,7 @@ def _check_tool_loop(client: OpenAI, model_id: str) -> None:
         model=model_id,
         messages=messages,
         tools=[GET_WEATHER_TOOL],
-        max_tokens=128,
+        max_tokens=1024,
     )
     final_text = (turn2.choices[0].message.content or "").strip()
     assert final_text, "Empty 2nd-turn tool response"

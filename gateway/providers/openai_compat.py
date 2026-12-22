@@ -52,10 +52,14 @@ _OPENROUTER_UNSUPPORTED_FIELDS = {
 }
 
 
+_STREAM_TIMEOUT = httpx.Timeout(connect=3.0, read=10.0, write=10.0, pool=5.0)
+_COMPLETE_TIMEOUT = httpx.Timeout(connect=3.0, read=60.0, write=10.0, pool=5.0)
+
+
 def create_shared_http_client() -> httpx.AsyncClient:
-    """Create one shared AsyncClient with 3s connect and 10s inter-chunk read timeout."""
+    """Create one shared AsyncClient with 3s connect and 10s inter-chunk stream read timeout."""
     return httpx.AsyncClient(
-        timeout=httpx.Timeout(connect=3.0, read=10.0, write=10.0, pool=5.0),
+        timeout=_STREAM_TIMEOUT,
         limits=httpx.Limits(max_connections=100, max_keepalive_connections=20),
     )
 
@@ -114,6 +118,23 @@ def _sanitize_payload(provider_name: str, body: dict[str, Any], model: str, stre
     elif provider_name == "gemini":
         for field in _GEMINI_UNSUPPORTED_FIELDS:
             payload.pop(field, None)
+        # Gemini 3.x requires thought_signature on replayed assistant tool_calls; standard OpenAI
+        # clients drop provider extra_content, so inject Google's official sentinel when absent.
+        if isinstance(payload.get("messages"), list):
+            fixed_msgs = []
+            for msg in payload["messages"]:
+                if isinstance(msg, dict) and msg.get("role") == "assistant" and isinstance(msg.get("tool_calls"), list):
+                    fixed_tcs = []
+                    for tc in msg["tool_calls"]:
+                        if isinstance(tc, dict) and "extra_content" not in tc:
+                            tc = {
+                                **tc,
+                                "extra_content": {"google": {"thought_signature": "skip_thought_signature_validator"}},
+                            }
+                        fixed_tcs.append(tc)
+                    msg = {**msg, "tool_calls": fixed_tcs}
+                fixed_msgs.append(msg)
+            payload["messages"] = fixed_msgs
     elif provider_name == "openrouter":
         for field in _OPENROUTER_UNSUPPORTED_FIELDS:
             payload.pop(field, None)
@@ -207,7 +228,9 @@ class OpenAICompatProvider(Provider):
 
         try:
             async with asyncio.timeout(TOTAL_TIMEOUT_SECONDS):
-                resp = await self._client.post(url, headers=self._headers(), json=payload)
+                resp = await self._client.post(
+                    url, headers=self._headers(), json=payload, timeout=_COMPLETE_TIMEOUT
+                )
         except (httpx.TimeoutException, TimeoutError) as exc:
             raise ProviderError(504, True, f"{self.name} request timed out", provider=self.name) from exc
         except httpx.HTTPError as exc:
@@ -229,7 +252,9 @@ class OpenAICompatProvider(Provider):
 
         try:
             async with asyncio.timeout(TOTAL_TIMEOUT_SECONDS):
-                async with self._client.stream("POST", url, headers=self._headers(), json=payload) as resp:
+                async with self._client.stream(
+                    "POST", url, headers=self._headers(), json=payload, timeout=_STREAM_TIMEOUT
+                ) as resp:
                     if resp.status_code >= 400:
                         raw_err = await resp.aread()
                         self._raise_http_error(resp.status_code, raw_err, resp.headers)

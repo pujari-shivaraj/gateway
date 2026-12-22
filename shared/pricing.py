@@ -18,9 +18,11 @@ MODEL_PRICING: dict[str, dict[str, float | int]] = {
     "gemini-2.5-flash-lite": {"usd_in_per_1m": 0.10, "usd_out_per_1m": 0.40, "quality_rank": 4},
     "gemini-embedding-001": {"usd_in_per_1m": 0.15, "usd_out_per_1m": 0.0, "quality_rank": 1},
     # OpenRouter free models (assigned reference list prices for meaningful ₹ cost accounting)
+    "nvidia/nemotron-3.5-lightning:free": {"usd_in_per_1m": 0.10, "usd_out_per_1m": 0.30, "quality_rank": 3},
+    "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free": {"usd_in_per_1m": 0.12, "usd_out_per_1m": 0.36, "quality_rank": 4},
+    "nvidia/nemotron-3-ultra-550b-a55b:free": {"usd_in_per_1m": 0.40, "usd_out_per_1m": 1.20, "quality_rank": 2},
     "google/gemma-4-31b-it:free": {"usd_in_per_1m": 0.13, "usd_out_per_1m": 0.38, "quality_rank": 3},
     "google/gemma-4-26b-a4b-it:free": {"usd_in_per_1m": 0.10, "usd_out_per_1m": 0.30, "quality_rank": 4},
-    "nvidia/nemotron-3.5-lightning:free": {"usd_in_per_1m": 0.10, "usd_out_per_1m": 0.30, "quality_rank": 4},
     "z-ai/glm-5.3:free": {"usd_in_per_1m": 0.20, "usd_out_per_1m": 0.60, "quality_rank": 3},
     "meta-llama/llama-3.3-70b-instruct:free": {"usd_in_per_1m": 0.30, "usd_out_per_1m": 0.90, "quality_rank": 3},
 }

@@ -21,9 +21,11 @@ class Settings(BaseSettings):
     GEMINI_API_KEY: str = ""
     OPENROUTER_API_KEY: str = ""
 
-    GROQ_MODELS: str = "llama-3.3-70b-versatile,llama-3.1-8b-instant"
-    GEMINI_MODELS: str = "gemini-2.5-flash,gemini-2.5-flash-lite"
-    OPENROUTER_MODELS: str = "meta-llama/llama-3.3-70b-instruct:free"
+    GROQ_MODELS: str = "openai/gpt-oss-120b,openai/gpt-oss-20b"
+    GEMINI_MODELS: str = "gemini-3.5-flash-lite,gemini-3.1-flash-lite"
+    OPENROUTER_MODELS: str = (
+        "nvidia/nemotron-3.5-lightning:free,nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free"
+    )
     GEMINI_EMBED_MODEL: str = "gemini-embedding-001"
 
     USD_INR_RATE: float = 85.0
