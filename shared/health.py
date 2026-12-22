@@ -46,15 +46,15 @@ def build_lifespan(service_name: str):
 
 async def run_health_check(app: FastAPI, service: str) -> JSONResponse:
     """Check Postgres (SELECT 1) and Redis (PING) and return health status JSON."""
-    pg_status = await _check_postgres(app)
-    redis_status = await _check_redis(app)
+    pg_status, pg_detail = await _check_postgres(app)
+    redis_status, redis_detail = await _check_redis(app)
     healthy = pg_status == "ok" and redis_status == "ok"
     if not healthy:
         logger.warning(
             "%s health check failed: postgres=%s redis=%s",
             service,
-            pg_status,
-            redis_status,
+            pg_detail,
+            redis_detail,
         )
     payload = {
         "status": "ok" if healthy else "error",
@@ -65,7 +65,16 @@ async def run_health_check(app: FastAPI, service: str) -> JSONResponse:
     return JSONResponse(status_code=200 if healthy else 503, content=payload)
 
 
-async def _check_postgres(app: FastAPI) -> str:
+def _format_error_detail(exc: Exception) -> tuple[str, str]:
+    """Return (error_class, detail_with_cause) with zero sensitive data."""
+    name = type(exc).__name__
+    cause = exc.__cause__ or exc.__context__
+    if cause is not None:
+        return name, f"{name}({type(cause).__name__})"
+    return name, name
+
+
+async def _check_postgres(app: FastAPI) -> tuple[str, str]:
     """Run SELECT 1 on Postgres, lazily initializing the pool if startup failed."""
     try:
         pool = getattr(app.state, "db_pool", None)
@@ -73,19 +82,19 @@ async def _check_postgres(app: FastAPI) -> str:
             pool = await create_db_pool(app.state.settings.DATABASE_URL)
             app.state.db_pool = pool
         await fetchval_with_retry(pool, "SELECT 1")
-        return "ok"
+        return "ok", "ok"
     except Exception as exc:  # noqa: BLE001 - return exact error class name per contract
-        return type(exc).__name__
+        return _format_error_detail(exc)
 
 
-async def _check_redis(app: FastAPI) -> str:
-    """Run PING on Redis and return 'ok' or the exception class name."""
+async def _check_redis(app: FastAPI) -> tuple[str, str]:
+    """Run PING on Redis and return ('ok', 'ok') or (error_class, error_detail)."""
     try:
         client = getattr(app.state, "redis", None)
         if client is None:
             client = create_redis_client(app.state.settings.REDIS_URL)
             app.state.redis = client
         await ping_redis(client)
-        return "ok"
+        return "ok", "ok"
     except Exception as exc:  # noqa: BLE001 - return exact error class name per contract
-        return type(exc).__name__
+        return _format_error_detail(exc)

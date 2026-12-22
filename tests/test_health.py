@@ -283,3 +283,33 @@ def test_sanitize_database_url_strips_channel_binding() -> None:
     )
     local = "postgresql://postgres:postgres@localhost:5432/tomato"
     assert sanitize_database_url(local) == local
+
+
+@pytest.mark.asyncio
+async def test_health_logs_root_cause_without_changing_json(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Nested connection causes are logged for diagnostics while JSON keeps the top error name."""
+    wrapped_err = ConnectionError("redis failed")
+    wrapped_err.__cause__ = ConnectionRefusedError("refused")
+
+    fake_pool = FakePool()
+    fake_redis = FakeRedis(fail_with=wrapped_err)
+
+    async def fake_create_db_pool(url: str):
+        return fake_pool
+
+    monkeypatch.setattr("shared.health.create_db_pool", fake_create_db_pool)
+    monkeypatch.setattr("shared.health.create_redis_client", lambda url: fake_redis)
+    get_settings.cache_clear()
+
+    with caplog.at_level(logging.WARNING, logger="shared.health"):
+        async with gateway_app.router.lifespan_context(gateway_app):
+            transport = httpx.ASGITransport(app=gateway_app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+                resp = await client.get("/health")
+
+    assert resp.status_code == 503
+    assert resp.json()["redis"] == "ConnectionError"
+    assert any("ConnectionError(ConnectionRefusedError)" in rec.message for rec in caplog.records)
