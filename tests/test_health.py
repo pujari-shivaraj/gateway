@@ -51,6 +51,11 @@ class FakeRedis:
         self.closed = True
 
 
+async def _noop_migrations(pool) -> list[str]:
+    """Stub migration runner for isolated /health tests."""
+    return []
+
+
 def test_settings_has_all_required_env_vars(monkeypatch: pytest.MonkeyPatch) -> None:
     """Settings exposes every env var from AGENTS.md with safe defaults and env overrides."""
     expected_fields = {
@@ -179,6 +184,7 @@ async def test_health_ok_and_lifespan_cleanup(
 
     monkeypatch.setattr("shared.health.create_db_pool", fake_create_db_pool)
     monkeypatch.setattr("shared.health.create_redis_client", lambda url: fake_redis)
+    monkeypatch.setattr("gateway.main.run_migrations", _noop_migrations)
     get_settings.cache_clear()
 
     async with app.router.lifespan_context(app):
@@ -210,6 +216,7 @@ async def test_health_reports_dependency_error_names(monkeypatch: pytest.MonkeyP
 
     monkeypatch.setattr("shared.health.create_db_pool", fake_create_db_pool)
     monkeypatch.setattr("shared.health.create_redis_client", lambda url: fake_redis)
+    monkeypatch.setattr("gateway.main.run_migrations", _noop_migrations)
     get_settings.cache_clear()
 
     async with gateway_app.router.lifespan_context(gateway_app):
@@ -237,6 +244,7 @@ async def test_control_root_renders_jinja_html(monkeypatch: pytest.MonkeyPatch) 
 
     monkeypatch.setattr("shared.health.create_db_pool", fake_create_db_pool)
     monkeypatch.setattr("shared.health.create_redis_client", lambda url: fake_redis)
+    monkeypatch.setattr("gateway.main.run_migrations", _noop_migrations)
     get_settings.cache_clear()
 
     async with control_app.router.lifespan_context(control_app):
@@ -302,6 +310,7 @@ async def test_health_logs_root_cause_without_changing_json(
 
     monkeypatch.setattr("shared.health.create_db_pool", fake_create_db_pool)
     monkeypatch.setattr("shared.health.create_redis_client", lambda url: fake_redis)
+    monkeypatch.setattr("gateway.main.run_migrations", _noop_migrations)
     get_settings.cache_clear()
 
     with caplog.at_level(logging.WARNING, logger="shared.health"):

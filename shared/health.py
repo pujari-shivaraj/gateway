@@ -1,6 +1,6 @@
 """Shared FastAPI lifespan and dependency health check helpers for gateway and control services; off the hot path."""
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 import logging
 
@@ -14,7 +14,10 @@ from shared.redis import close_redis_client, create_redis_client, ping_redis
 logger = logging.getLogger(__name__)
 
 
-def build_lifespan(service_name: str):
+def build_lifespan(
+    service_name: str,
+    on_startup: Callable[[FastAPI], Awaitable[None]] | None = None,
+):
     """Return a FastAPI lifespan context manager that owns Postgres and Redis clients."""
 
     @asynccontextmanager
@@ -34,6 +37,9 @@ def build_lifespan(service_name: str):
             app.state.db_pool = await create_db_pool(settings.DATABASE_URL)
         except Exception as exc:  # noqa: BLE001 - startup continues so /health can report error name
             logger.warning("%s startup Postgres connection failed: %s", service_name, type(exc).__name__)
+
+        if on_startup is not None:
+            await on_startup(app)
 
         try:
             yield

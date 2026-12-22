@@ -17,6 +17,8 @@ RUN pip install --no-cache-dir -r requirements.txt \
 COPY shared/ ./shared/
 COPY gateway/ ./gateway/
 COPY worker/ ./worker/
+COPY migrations/ ./migrations/
+COPY scripts/ ./scripts/
 COPY start-gateway.sh ./start-gateway.sh
 
 RUN sed -i 's/\r$//' /app/start-gateway.sh \
