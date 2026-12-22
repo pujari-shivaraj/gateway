@@ -2,6 +2,7 @@
 
 import asyncio
 from typing import Any
+from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 import asyncpg
 
@@ -14,13 +15,27 @@ RETRYABLE_DB_ERRORS = (
 )
 
 
+def sanitize_database_url(database_url: str) -> str:
+    """Strip query parameters unsupported by asyncpg (e.g. Neon's channel_binding)."""
+    parsed = urlparse(database_url)
+    if not parsed.query:
+        return database_url
+    filtered = [
+        (key, value)
+        for key, value in parse_qsl(parsed.query, keep_blank_values=True)
+        if key != "channel_binding"
+    ]
+    return urlunparse(parsed._replace(query=urlencode(filtered)))
+
+
 async def create_db_pool(database_url: str) -> asyncpg.Pool:
     """Create an asyncpg connection pool (min_size=1 for Neon), retrying once on connection error."""
+    clean_url = sanitize_database_url(database_url)
     last_exc: Exception | None = None
     for attempt in range(2):
         try:
             return await asyncpg.create_pool(
-                dsn=database_url,
+                dsn=clean_url,
                 min_size=1,
                 max_size=10,
                 command_timeout=30.0,

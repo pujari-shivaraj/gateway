@@ -23,7 +23,12 @@ def build_lifespan(service_name: str):
         app.state.settings = settings
         app.state.service_name = service_name
         app.state.db_pool = None
-        app.state.redis = create_redis_client(settings.REDIS_URL)
+        app.state.redis = None
+
+        try:
+            app.state.redis = create_redis_client(settings.REDIS_URL)
+        except Exception as exc:  # noqa: BLE001 - startup continues so /health can report error name
+            logger.warning("%s startup Redis client init failed: %s", service_name, type(exc).__name__)
 
         try:
             app.state.db_pool = await create_db_pool(settings.DATABASE_URL)
@@ -44,6 +49,13 @@ async def run_health_check(app: FastAPI, service: str) -> JSONResponse:
     pg_status = await _check_postgres(app)
     redis_status = await _check_redis(app)
     healthy = pg_status == "ok" and redis_status == "ok"
+    if not healthy:
+        logger.warning(
+            "%s health check failed: postgres=%s redis=%s",
+            service,
+            pg_status,
+            redis_status,
+        )
     payload = {
         "status": "ok" if healthy else "error",
         "service": service,
@@ -69,7 +81,11 @@ async def _check_postgres(app: FastAPI) -> str:
 async def _check_redis(app: FastAPI) -> str:
     """Run PING on Redis and return 'ok' or the exception class name."""
     try:
-        await ping_redis(app.state.redis)
+        client = getattr(app.state, "redis", None)
+        if client is None:
+            client = create_redis_client(app.state.settings.REDIS_URL)
+            app.state.redis = client
+        await ping_redis(client)
         return "ok"
     except Exception as exc:  # noqa: BLE001 - return exact error class name per contract
         return type(exc).__name__

@@ -10,7 +10,7 @@ import pytest
 from control.main import app as control_app
 from gateway.main import app as gateway_app
 from shared.config import Settings, get_settings
-from shared.db import create_db_pool, fetchval_with_retry
+from shared.db import create_db_pool, fetchval_with_retry, sanitize_database_url
 from shared.redis import create_redis_client
 from worker.main import run_worker
 
@@ -273,3 +273,13 @@ def test_create_redis_client_from_url() -> None:
     client = create_redis_client("redis://localhost:6379/0")
     assert client.connection_pool.connection_kwargs["host"] == "localhost"
     assert client.connection_pool.connection_kwargs["port"] == 6379
+
+
+def test_sanitize_database_url_strips_channel_binding() -> None:
+    """Neon's channel_binding param is stripped while sslmode is preserved for asyncpg."""
+    dsn = "postgresql://user:pass@ep-demo.aws.neon.tech/neondb?sslmode=require&channel_binding=require"
+    assert sanitize_database_url(dsn) == (
+        "postgresql://user:pass@ep-demo.aws.neon.tech/neondb?sslmode=require"
+    )
+    local = "postgresql://postgres:postgres@localhost:5432/tomato"
+    assert sanitize_database_url(local) == local
