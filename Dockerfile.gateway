@@ -1,0 +1,27 @@
+FROM python:3.12-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PORT=8000
+
+WORKDIR /app
+
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt \
+    && useradd --create-home --shell /bin/bash appuser
+
+COPY shared/ ./shared/
+COPY gateway/ ./gateway/
+COPY worker/ ./worker/
+COPY start-gateway.sh ./start-gateway.sh
+
+RUN sed -i 's/\r$//' /app/start-gateway.sh \
+    && chmod +x /app/start-gateway.sh \
+    && chown -R appuser:appuser /app
+
+USER appuser
+
+EXPOSE 8000
+
+CMD ["./start-gateway.sh"]
