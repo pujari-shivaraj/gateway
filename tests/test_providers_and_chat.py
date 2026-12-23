@@ -14,7 +14,7 @@ from gateway.providers.base import ProviderError, is_retryable_status
 from gateway.providers.mock import MockProvider
 from gateway.providers.openai_compat import OpenAICompatProvider, create_shared_http_client
 from shared.catalog import build_catalog, find_catalog_entry
-from shared.config import Settings, get_settings
+from shared.config import RESILIENCE_CONFIG, ResilienceConfig, Settings, get_settings
 from shared.keys import get_key_prefix, hash_api_key
 from shared.pricing import compute_cost_inr
 
@@ -68,9 +68,61 @@ class StubPool:
         return None
 
 
+class StubPipeline:
+    def __init__(self, redis: "StubRedis") -> None:
+        self._redis = redis
+        self._ops: list = []
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb):
+        return False
+
+    def set(self, key: str, value: str, ex: int | None = None, nx: bool = False):
+        self._ops.append(lambda: True)
+        return self
+
+    def delete(self, *keys: str):
+        self._ops.append(lambda: len(keys))
+        return self
+
+    def zremrangebyscore(self, key: str, min_score, max_score):
+        self._ops.append(lambda: 0)
+        return self
+
+    def zadd(self, key: str, mapping: dict[str, float]):
+        zset = self._redis.zsets.setdefault(key, {})
+        self._ops.append(lambda: zset.update(mapping) or len(mapping))
+        return self
+
+    def zcard(self, key: str):
+        self._ops.append(lambda: len(self._redis.zsets.get(key, {})))
+        return self
+
+    def expire(self, key: str, seconds: int):
+        self._ops.append(lambda: True)
+        return self
+
+    def hset(self, key: str, mapping: dict[str, str]):
+        self._ops.append(lambda: len(mapping))
+        return self
+
+    def hgetall(self, key: str):
+        self._ops.append(lambda: {})
+        return self
+
+    async def execute(self) -> list:
+        return [op() for op in self._ops]
+
+
 class StubRedis:
     def __init__(self) -> None:
         self.store: dict[str, str] = {}
+        self.zsets: dict[str, dict[str, float]] = {}
+
+    def pipeline(self, transaction: bool = True) -> StubPipeline:
+        return StubPipeline(self)
 
     async def ping(self) -> bool:
         return True
@@ -78,7 +130,7 @@ class StubRedis:
     async def get(self, key: str) -> str | None:
         return self.store.get(key)
 
-    async def set(self, key: str, value: str, ex: int | None = None) -> bool:
+    async def set(self, key: str, value: str, ex: int | None = None, nx: bool = False) -> bool:
         self.store[key] = value
         return True
 
@@ -458,23 +510,26 @@ async def test_gateway_stream_usage_estimation_when_upstream_omits_usage(
 async def test_gateway_stream_pre_first_byte_error_and_ctx_usage_estimated(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Pre-first-byte upstream 429 returns HTTP 429 JSON error; stream without usage sets usage_estimated."""
+    """Exhausted stream retries return 502 all_providers_failed; stream without usage sets usage_estimated."""
     monkeypatch.setenv("GROQ_API_KEY", "test-groq-key")
     monkeypatch.setenv("GEMINI_API_KEY", "")
     monkeypatch.setenv("OPENROUTER_API_KEY", "")
     monkeypatch.setenv("GROQ_MODELS", "openai/gpt-oss-120b")
+    monkeypatch.setattr("gateway.resilience.RESILIENCE_CONFIG", ResilienceConfig(retry_base_delay_seconds=0.0))
 
     raw_key = "tmt_step4_err_ctx_key"
     _setup_gateway(monkeypatch, raw_key)
 
     captured_ctxs = []
-    orig_handle_streaming = __import__("gateway.chat", fromlist=["_handle_streaming"])._handle_streaming
+    orig_build_streaming = __import__(
+        "gateway.chat", fromlist=["_build_streaming_response"]
+    )._build_streaming_response
 
-    async def spy_handle_streaming(provider, body_dict, body, ctx, settings):
-        captured_ctxs.append(ctx)
-        return await orig_handle_streaming(provider, body_dict, body, ctx, settings)
+    def spy_build_streaming(*args, **kwargs):
+        captured_ctxs.append(kwargs.get("ctx") or args[6])
+        return orig_build_streaming(*args, **kwargs)
 
-    monkeypatch.setattr("gateway.chat._handle_streaming", spy_handle_streaming)
+    monkeypatch.setattr("gateway.chat._build_streaming_response", spy_build_streaming)
 
     sse_no_usage = (
         'data: {"id":"1","object":"chat.completion.chunk","model":"openai/gpt-oss-120b","choices":[{"index":0,"delta":{"role":"assistant","content":"Done"},"finish_reason":"stop"}]}\n\n'
@@ -484,6 +539,7 @@ async def test_gateway_stream_pre_first_byte_error_and_ctx_usage_estimated(
     with respx.mock(assert_all_called=True) as mock_router:
         route = mock_router.post("https://api.groq.com/openai/v1/chat/completions").mock(
             side_effect=[
+                httpx.Response(429, json={"error": {"message": "too many requests"}}),
                 httpx.Response(429, json={"error": {"message": "too many requests"}}),
                 httpx.Response(200, content=sse_no_usage, headers={"content-type": "text/event-stream"}),
             ]
@@ -497,8 +553,8 @@ async def test_gateway_stream_pre_first_byte_error_and_ctx_usage_estimated(
                     headers={"Authorization": f"Bearer {raw_key}"},
                     json={"model": "auto", "messages": [{"role": "user", "content": "hi"}], "stream": True},
                 )
-                assert r_err.status_code == 429
-                assert r_err.json()["error"]["code"] == "upstream_rate_limit"
+                assert r_err.status_code == 502
+                assert r_err.json()["error"]["code"] == "all_providers_failed"
 
                 r_ok = await client.post(
                     "/v1/chat/completions",
@@ -506,7 +562,7 @@ async def test_gateway_stream_pre_first_byte_error_and_ctx_usage_estimated(
                     json={"model": "auto", "messages": [{"role": "user", "content": "hi"}], "stream": True},
                 )
                 assert r_ok.status_code == 200
-                assert route.call_count == 2
+                assert route.call_count == 3
 
     assert captured_ctxs[-1].usage_estimated is True
     assert captured_ctxs[-1].ttft_ms is not None and captured_ctxs[-1].ttft_ms >= 0

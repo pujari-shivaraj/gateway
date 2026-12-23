@@ -10,14 +10,17 @@ from gateway.errors import register_error_handlers
 from gateway.eval_hooks import router as eval_hooks_router
 from gateway.providers.openai_compat import create_shared_http_client
 from scripts.migrate import run_migrations
+from shared.breaker import CircuitBreaker
+from shared.config import RESILIENCE_CONFIG
 from shared.health import build_lifespan, run_health_check
 
 logger = logging.getLogger(__name__)
 
 
 async def _on_gateway_startup(app: FastAPI) -> None:
-    """Create shared httpx.AsyncClient and run pending SQL migrations on startup."""
+    """Create shared httpx.AsyncClient, circuit breaker, and run pending SQL migrations on startup."""
     app.state.http_client = create_shared_http_client()
+    app.state.breaker = CircuitBreaker.from_config(app.state.redis, RESILIENCE_CONFIG)
     pool = getattr(app.state, "db_pool", None)
     if pool is None:
         logger.warning("Skipping startup migrations because Postgres pool is unavailable")

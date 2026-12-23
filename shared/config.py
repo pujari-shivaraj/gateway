@@ -1,8 +1,27 @@
-"""Loads and validates environment configuration via pydantic-settings; read at startup and shared by hot-path and control-plane modules."""
+"""Loads and validates environment configuration via pydantic-settings plus resilience config constants."""
 
+from dataclasses import dataclass
 from functools import lru_cache
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+@dataclass(frozen=True)
+class ResilienceConfig:
+    """Centralized circuit breaker, retry, and EWMA latency constants (Step 5)."""
+
+    breaker_failure_threshold: int = 5
+    breaker_window_seconds: float = 30.0
+    breaker_open_seconds: float = 30.0
+    breaker_cache_ttl_seconds: float = 2.0
+    retry_max_retries: int = 1
+    retry_base_delay_seconds: float = 0.2
+    retry_max_retry_after_seconds: float = 2.0
+    latency_sync_interval_seconds: float = 10.0
+    latency_ewma_alpha: float = 0.3
+
+
+RESILIENCE_CONFIG = ResilienceConfig()
 
 
 class Settings(BaseSettings):

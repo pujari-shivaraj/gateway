@@ -1,4 +1,4 @@
-"""POST /v1/chat/completions handler (on the gateway hot path): validates requests, relays providers, streams SSE."""
+"""POST /v1/chat/completions handler (on the gateway hot path): validates, routes, falls back, relays SSE."""
 
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
@@ -7,7 +7,7 @@ import time
 from typing import Any
 import uuid
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -15,9 +15,12 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from gateway.auth import require_team
 from gateway.errors import GatewayError
 from gateway.providers.base import Provider, ProviderError
+from gateway.providers.mock import MockProvider
 from gateway.providers.openai_compat import OpenAICompatProvider, create_shared_http_client
-from shared.catalog import build_catalog, find_catalog_entry
-from shared.config import Settings, get_settings
+from gateway.resilience import call_with_fallback, parse_chaos_header
+from gateway.router import candidates, configured_provider_keys, record_provider_ttft, sync_latency_stats
+from shared.breaker import CircuitBreaker
+from shared.config import RESILIENCE_CONFIG, Settings, get_settings
 from shared.models import Team
 from shared.pricing import compute_cost_inr
 
@@ -67,57 +70,27 @@ def _get_http_client(request: Request) -> httpx.AsyncClient:
     return client
 
 
-def _configured_api_keys(settings: Settings) -> dict[str, str]:
-    """Return non-empty API keys keyed by real provider name."""
-    candidates = {
-        "groq": settings.GROQ_API_KEY.strip(),
-        "gemini": settings.GEMINI_API_KEY.strip(),
-        "openrouter": settings.OPENROUTER_API_KEY.strip(),
-    }
-    return {name: key for name, key in candidates.items() if key}
+def _get_breaker(request: Request) -> CircuitBreaker:
+    """Return the shared CircuitBreaker, initializing lazily if lifespan was skipped."""
+    breaker = getattr(request.app.state, "breaker", None)
+    if breaker is None:
+        redis_client = getattr(request.app.state, "redis", None)
+        breaker = CircuitBreaker.from_config(redis_client, RESILIENCE_CONFIG)
+        request.app.state.breaker = breaker
+    return breaker
 
 
-def _select_provider_and_model(
-    settings: Settings,
-    http_client: httpx.AsyncClient,
-    requested_model: str,
-) -> tuple[Provider, str]:
-    """Exact catalog match -> that provider; anything else -> first configured real provider."""
-    catalog = build_catalog(settings)
-    api_keys = _configured_api_keys(settings)
+def _make_provider_factory(settings: Settings, http_client: httpx.AsyncClient):
+    """Create a factory turning provider name into a Provider instance."""
+    api_keys = configured_provider_keys(settings)
 
-    entry = find_catalog_entry(catalog, requested_model)
-    if entry is not None:
-        api_key = api_keys.get(entry.provider)
-        if not api_key:
-            raise GatewayError(
-                status_code=502,
-                message=f"Provider '{entry.provider}' is not configured.",
-                error_type="api_error",
-                code="provider_not_configured",
-            )
-        return OpenAICompatProvider(entry.provider, api_key, http_client), entry.model_id
+    def factory(provider_name: str) -> Provider:
+        if provider_name == "mock":
+            return MockProvider(delay_ms=settings.MOCK_DELAY_MS)
+        api_key = api_keys.get(provider_name, "")
+        return OpenAICompatProvider(provider_name, api_key, http_client)
 
-    for candidate in catalog:
-        api_key = api_keys.get(candidate.provider)
-        if api_key:
-            return OpenAICompatProvider(candidate.provider, api_key, http_client), candidate.model_id
-
-    raise GatewayError(
-        status_code=502,
-        message="No real LLM providers are configured.",
-        error_type="api_error",
-        code="no_providers_configured",
-    )
-
-
-def _map_provider_error(exc: ProviderError) -> GatewayError:
-    """Convert upstream ProviderError into an OpenAI-shaped GatewayError."""
-    if exc.status == 429:
-        return GatewayError(429, exc.message, "rate_limit_error", "upstream_rate_limit")
-    if 400 <= exc.status < 500:
-        return GatewayError(exc.status, exc.message, "invalid_request_error", "upstream_bad_request")
-    return GatewayError(502, exc.message, "api_error", "upstream_error")
+    return factory
 
 
 def _estimate_tokens(char_count: int) -> int:
@@ -169,6 +142,7 @@ def _tomato_headers(ctx: RequestContext) -> dict[str, str]:
         "X-Tomato-Request-Id": ctx.request_id,
         "X-Tomato-Provider": ctx.provider,
         "X-Tomato-Model": ctx.model_used,
+        "X-Tomato-Fallbacks": str(ctx.fallbacks),
     }
 
 
@@ -191,23 +165,30 @@ def _format_sse_chunk(
     return f"data: {json.dumps(chunk)}\n\n"
 
 
-async def _handle_non_streaming(
-    provider: Provider,
-    body_dict: dict[str, Any],
+async def _record_latency_background(
+    provider_name: str,
+    latency_ms: float | None,
+    redis_client,
+) -> None:
+    """Update EWMA latency stats and sync to Redis every 10s off the hot path."""
+    if not provider_name or provider_name == "mock":
+        return
+    if latency_ms is not None:
+        record_provider_ttft(provider_name, latency_ms, alpha=RESILIENCE_CONFIG.latency_ewma_alpha)
+    await sync_latency_stats(redis_client, RESILIENCE_CONFIG)
+
+
+async def _build_non_streaming_response(
+    result: dict[str, Any],
     body: ChatCompletionRequest,
     ctx: RequestContext,
     settings: Settings,
+    provider_ms: float | None,
+    redis_client,
+    background_tasks: BackgroundTasks,
 ) -> JSONResponse:
-    """Execute a non-streaming completion, normalize model/usage, and return JSON."""
-    provider_started = time.monotonic()
-    try:
-        result = await provider.complete(body_dict, ctx.model_used)
-    except ProviderError as exc:
-        ctx.status = exc.status
-        ctx.error = exc.message
-        raise _map_provider_error(exc) from exc
-
-    ctx.provider_ms = (time.monotonic() - provider_started) * 1000.0
+    """Normalize non-streaming response model/usage, compute cost, and schedule background stats."""
+    ctx.provider_ms = provider_ms
     result["model"] = body.model
 
     usage = result.get("usage")
@@ -231,28 +212,34 @@ async def _handle_non_streaming(
 
     ctx.cost_inr = compute_cost_inr(ctx.model_used, ctx.tokens_in, ctx.tokens_out, settings.USD_INR_RATE)
     ctx.total_ms = (time.monotonic() - ctx.started_at) * 1000.0
-    return JSONResponse(status_code=200, content=result, headers=_tomato_headers(ctx))
+    background_tasks.add_task(
+        _record_latency_background, ctx.provider, provider_ms, redis_client
+    )
+    return JSONResponse(
+        status_code=200,
+        content=result,
+        headers=_tomato_headers(ctx),
+        background=background_tasks,
+    )
 
 
-async def _handle_streaming(
-    provider: Provider,
-    body_dict: dict[str, Any],
+def _build_streaming_response(
+    first_chunk: dict[str, Any] | None,
+    stream_iter: AsyncIterator[dict[str, Any]],
+    *,
+    is_probe: bool,
+    provider_ttft_ms: float | None,
+    breaker: CircuitBreaker,
     body: ChatCompletionRequest,
     ctx: RequestContext,
     settings: Settings,
+    redis_client,
+    background_tasks: BackgroundTasks,
 ) -> StreamingResponse:
-    """Peek first chunk before sending headers, then relay SSE chunks immediately."""
+    """Stream SSE chunks from an opened upstream iterator; mid-stream errors emit SSE error + [DONE]."""
     client_wants_usage = bool((body.stream_options or {}).get("include_usage", False))
     stable_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
-    provider_started = time.monotonic()
-    stream_iter: AsyncIterator[dict[str, Any]] = provider.stream(body_dict, ctx.model_used)
-
-    try:
-        first_chunk = await anext(stream_iter, None)
-    except ProviderError as exc:
-        ctx.status = exc.status
-        ctx.error = exc.message
-        raise _map_provider_error(exc) from exc
+    stream_started = time.monotonic()
 
     if first_chunk is not None:
         ctx.ttft_ms = (time.monotonic() - ctx.started_at) * 1000.0
@@ -288,6 +275,7 @@ async def _handle_streaming(
         except ProviderError as exc:
             ctx.status = exc.status
             ctx.error = exc.message
+            background_tasks.add_task(breaker.record_failure, ctx.provider, was_probe=is_probe)
             err_payload = {
                 "error": {
                     "message": exc.message,
@@ -299,7 +287,7 @@ async def _handle_streaming(
             yield "data: [DONE]\n\n"
             return
 
-        ctx.provider_ms = (time.monotonic() - provider_started) * 1000.0
+        ctx.provider_ms = (provider_ttft_ms or 0.0) + (time.monotonic() - stream_started) * 1000.0
         if not saw_usage:
             ctx.tokens_in = _estimate_prompt_tokens(body.messages)
             ctx.tokens_out = _estimate_tokens(output_chars)
@@ -325,20 +313,31 @@ async def _handle_streaming(
         ctx.total_ms = (time.monotonic() - ctx.started_at) * 1000.0
         yield "data: [DONE]\n\n"
 
+        background_tasks.add_task(breaker.record_success, ctx.provider, was_probe=is_probe)
+        background_tasks.add_task(
+            _record_latency_background, ctx.provider, provider_ttft_ms, redis_client
+        )
+
     headers = {
         **_tomato_headers(ctx),
         "Cache-Control": "no-cache",
         "X-Accel-Buffering": "no",
     }
-    return StreamingResponse(event_generator(), media_type="text/event-stream", headers=headers)
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers=headers,
+        background=background_tasks,
+    )
 
 
 @router.post("/v1/chat/completions")
 async def chat_completions(
     request: Request,
+    background_tasks: BackgroundTasks,
     team: Team = Depends(require_team),
 ):
-    """OpenAI-compatible /v1/chat/completions endpoint supporting SSE streaming and tool calls."""
+    """OpenAI-compatible /v1/chat/completions with policy routing, retries, circuit breaker, and chaos."""
     try:
         raw_payload = await request.json()
         body = ChatCompletionRequest.model_validate(raw_payload)
@@ -352,17 +351,61 @@ async def chat_completions(
 
     settings = getattr(request.app.state, "settings", None) or get_settings()
     http_client = _get_http_client(request)
-    provider, model_used = _select_provider_and_model(settings, http_client, body.model)
+    breaker = _get_breaker(request)
+    redis_client = getattr(request.app.state, "redis", None)
+
+    candidate_list = candidates(team, body.model, settings)
+    if not candidate_list:
+        raise GatewayError(
+            status_code=502,
+            message="No real LLM providers are configured.",
+            error_type="api_error",
+            code="no_providers_configured",
+        )
+
+    chaos_providers = parse_chaos_header(
+        request.headers.get("x-tomato-chaos"),
+        enabled=settings.EVAL_HOOKS_ENABLED,
+    )
 
     ctx = RequestContext(
         request_id=f"req_{uuid.uuid4().hex[:16]}",
         team=team,
         model_requested=body.model,
-        provider=provider.name,
-        model_used=model_used,
     )
     request.state.ctx = ctx
 
+    outcome = await call_with_fallback(
+        ctx,
+        raw_payload,
+        candidate_list,
+        breaker=breaker,
+        provider_factory=_make_provider_factory(settings, http_client),
+        chaos_providers=chaos_providers,
+    )
+
     if body.stream:
-        return await _handle_streaming(provider, raw_payload, body, ctx, settings)
-    return await _handle_non_streaming(provider, raw_payload, body, ctx, settings)
+        assert outcome.stream_iter is not None
+        return _build_streaming_response(
+            outcome.first_chunk,
+            outcome.stream_iter,
+            is_probe=outcome.is_probe,
+            provider_ttft_ms=outcome.provider_ms,
+            breaker=breaker,
+            body=body,
+            ctx=ctx,
+            settings=settings,
+            redis_client=redis_client,
+            background_tasks=background_tasks,
+        )
+
+    assert outcome.response is not None
+    return await _build_non_streaming_response(
+        outcome.response,
+        body,
+        ctx,
+        settings,
+        outcome.provider_ms,
+        redis_client,
+        background_tasks,
+    )

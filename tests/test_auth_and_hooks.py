@@ -10,7 +10,6 @@ import pytest
 
 from gateway.auth import clear_auth_cache
 from gateway.main import app as gateway_app
-from gateway.providers.mock import MockProvider
 from shared.config import get_settings
 from shared.keys import generate_api_key, get_key_prefix, hash_api_key
 
@@ -163,12 +162,13 @@ def _patch_gateway_deps(monkeypatch: pytest.MonkeyPatch, store: FakeAuthStore, r
     async def fake_migrations(pool):
         return []
 
+    monkeypatch.setenv("MOCK_DELAY_MS", "0")
     monkeypatch.setattr("shared.health.create_db_pool", fake_create_db_pool)
     monkeypatch.setattr("shared.health.create_redis_client", lambda url: redis_cache)
     monkeypatch.setattr("gateway.main.run_migrations", fake_migrations)
     monkeypatch.setattr(
-        "gateway.chat._select_provider_and_model",
-        lambda settings, client, model: (MockProvider(delay_ms=0, name="mock"), "mock-model"),
+        "gateway.chat.candidates",
+        lambda team, model, settings: [("mock", "mock-model")],
     )
 
 
