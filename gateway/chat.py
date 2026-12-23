@@ -25,6 +25,7 @@ from gateway.cache import (
 from gateway.errors import GatewayError
 from gateway.limits import charge_usage, check_limits
 from gateway.policy import check_blocked_topics
+from gateway.prompts import resolve_prompt
 from gateway.providers.base import Provider, ProviderError
 from gateway.providers.mock import MockProvider
 from gateway.providers.openai_compat import OpenAICompatProvider, create_shared_http_client
@@ -40,9 +41,11 @@ from gateway.traces import (
 )
 from shared.breaker import CircuitBreaker
 from shared.config import RESILIENCE_CONFIG, Settings, get_settings
+from shared.db import create_db_pool
 from shared.models import Team
 from shared.pii import redact_messages
 from shared.pricing import cost_inr
+from shared.templates import MissingPromptVariableError, render_template
 
 router = APIRouter(tags=["chat"])
 
@@ -58,6 +61,14 @@ def init_request_context(request: Request) -> RequestContext:
     return ctx
 
 
+class PromptReference(BaseModel):
+    """Versioned prompt reference embedded on POST /v1/chat/completions requests."""
+
+    name: str = Field(min_length=1)
+    variables: dict[str, Any] | None = None
+    version: int | None = Field(default=None, ge=1)
+
+
 class ChatCompletionRequest(BaseModel):
     """OpenAI chat completion payload allowing extra fields for tools and provider options."""
 
@@ -67,6 +78,7 @@ class ChatCompletionRequest(BaseModel):
     messages: list[dict[str, Any]] = Field(min_length=1)
     stream: bool = False
     stream_options: dict[str, Any] | None = None
+    prompt: PromptReference | None = None
 
 
 def _get_http_client(request: Request) -> httpx.AsyncClient:
@@ -767,12 +779,37 @@ async def chat_completions(
     schema_spec = parse_response_format(raw_payload.get("response_format"))
     http_client = _get_http_client(request)
     breaker = _get_breaker(request)
+    db_pool = getattr(request.app.state, "db_pool", None)
+
+    working_messages = list(body.messages)
+    if body.prompt is not None:
+        if db_pool is None:
+            db_pool = await create_db_pool(settings.DATABASE_URL)
+            request.app.state.db_pool = db_pool
+        resolved_prompt = await resolve_prompt(db_pool, body.prompt.name, body.prompt.version)
+        ctx.prompt_name = resolved_prompt.name
+        ctx.prompt_version = resolved_prompt.version
+        try:
+            rendered_system = render_template(
+                resolved_prompt.system_template,
+                body.prompt.variables,
+                declared_variables=resolved_prompt.variables,
+            )
+        except MissingPromptVariableError as exc:
+            raise GatewayError(
+                status_code=400,
+                message=str(exc),
+                error_type="invalid_request_error",
+                code="missing_prompt_variable",
+            ) from exc
+        working_messages = [{"role": "system", "content": rendered_system}, *working_messages]
 
     # Redact PII before any message text leaves the gateway (including embeddings and traces).
-    redacted_messages, redactions = redact_messages(body.messages)
+    redacted_messages, redactions = redact_messages(working_messages)
     ctx.redactions = redactions
     ctx.prompt_preview = extract_prompt_preview(redacted_messages)
-    upstream_payload = {**raw_payload, "messages": redacted_messages}
+    upstream_payload = {k: v for k, v in raw_payload.items() if k != "prompt"}
+    upstream_payload["messages"] = redacted_messages
     await check_blocked_topics(
         redacted_messages,
         team,
@@ -780,7 +817,6 @@ async def chat_completions(
         settings=settings,
     )
 
-    db_pool = getattr(request.app.state, "db_pool", None)
     cache_lookup = await lookup_cache(
         db_pool,
         team,

@@ -1,11 +1,15 @@
 """Postgres analytics and trace detail queries for the control dashboard (off the hot path)."""
 
 from datetime import datetime, timedelta
+import difflib
 import json
 from typing import Any
 from uuid import UUID
 
+import asyncpg
+
 from shared.db import fetch_with_retry, fetchrow_with_retry
+from shared.templates import extract_variables
 
 WINDOW_SPECS: dict[str, tuple[timedelta, str]] = {
     "1h": (timedelta(hours=1), "minute"),
@@ -354,3 +358,294 @@ async def fetch_active_key_hashes_for_team(pool, team_id: UUID) -> list[str]:
         team_id,
     )
     return [str(r["key_hash"]) for r in rows]
+
+
+class DuplicatePromptError(ValueError):
+    """Raised when attempting to create a prompt whose name already exists."""
+
+
+LIST_PROMPTS_SQL = """
+SELECT
+    p.id,
+    p.name,
+    p.description,
+    p.created_at,
+    pv_act.version AS active_version,
+    av.promoted_at
+FROM prompts p
+LEFT JOIN active_versions av ON av.prompt_id = p.id
+LEFT JOIN prompt_versions pv_act ON pv_act.id = av.version_id
+ORDER BY p.name ASC
+"""
+
+LIST_PROMPT_VERSIONS_SQL = """
+SELECT
+    id,
+    prompt_id,
+    version,
+    system_template,
+    variables,
+    note,
+    created_at
+FROM prompt_versions
+ORDER BY prompt_id, version ASC
+"""
+
+
+def _build_template_diff(prev_text: str, curr_text: str, prev_ver: int, curr_ver: int) -> list[dict[str, str]]:
+    """Compute a simple line-level diff list between consecutive prompt versions."""
+    lines = list(
+        difflib.unified_diff(
+            prev_text.splitlines(),
+            curr_text.splitlines(),
+            fromfile=f"v{prev_ver}",
+            tofile=f"v{curr_ver}",
+            lineterm="",
+            n=2,
+        )
+    )
+    out: list[dict[str, str]] = []
+    for line in lines:
+        if line.startswith("---") or line.startswith("+++") or line.startswith("@@"):
+            kind = "hdr"
+        elif line.startswith("+"):
+            kind = "add"
+        elif line.startswith("-"):
+            kind = "del"
+        else:
+            kind = "ctx"
+        out.append({"kind": kind, "text": line})
+    return out
+
+
+async def list_prompts_with_versions(pool) -> list[dict[str, Any]]:
+    """Return every prompt with its ordered versions, active flag, and consecutive diffs."""
+    prompt_rows = await fetch_with_retry(pool, LIST_PROMPTS_SQL)
+    version_rows = await fetch_with_retry(pool, LIST_PROMPT_VERSIONS_SQL)
+
+    versions_by_prompt: dict[str, list[dict[str, Any]]] = {}
+    for raw_v in version_rows:
+        v = dict(raw_v)
+        pid = str(v["prompt_id"])
+        versions_by_prompt.setdefault(pid, []).append(
+            {
+                "id": str(v["id"]),
+                "prompt_id": pid,
+                "version": int(v["version"]),
+                "system_template": str(v["system_template"]),
+                "variables": list(v.get("variables") or []),
+                "note": str(v.get("note") or ""),
+                "created_at": v["created_at"].isoformat() if isinstance(v.get("created_at"), datetime) else v.get("created_at"),
+            }
+        )
+
+    prompts_out: list[dict[str, Any]] = []
+    for raw_p in prompt_rows:
+        p = dict(raw_p)
+        pid = str(p["id"])
+        active_ver = int(p["active_version"]) if p.get("active_version") is not None else None
+        p_versions = versions_by_prompt.get(pid, [])
+        diffs: list[dict[str, Any]] = []
+        for idx, ver in enumerate(p_versions):
+            ver["is_active"] = active_ver is not None and ver["version"] == active_ver
+            if idx > 0:
+                prev = p_versions[idx - 1]
+                diffs.append(
+                    {
+                        "from_version": prev["version"],
+                        "to_version": ver["version"],
+                        "lines": _build_template_diff(
+                            prev["system_template"],
+                            ver["system_template"],
+                            prev["version"],
+                            ver["version"],
+                        ),
+                    }
+                )
+
+        prompts_out.append(
+            {
+                "id": pid,
+                "name": str(p["name"]),
+                "description": str(p.get("description") or ""),
+                "created_at": p["created_at"].isoformat() if isinstance(p.get("created_at"), datetime) else p.get("created_at"),
+                "active_version": active_ver,
+                "promoted_at": p["promoted_at"].isoformat() if isinstance(p.get("promoted_at"), datetime) else p.get("promoted_at"),
+                "versions": p_versions,
+                "diffs": diffs,
+            }
+        )
+    return prompts_out
+
+
+async def create_prompt_record(
+    pool,
+    *,
+    name: str,
+    description: str = "",
+    system_template: str | None = None,
+    variables: list[str] | None = None,
+    note: str = "",
+    activate: bool = False,
+) -> dict[str, Any]:
+    """Create a prompt (and optional initial v1) in Postgres."""
+    clean_name = name.strip()
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            try:
+                p_row = await conn.fetchrow(
+                    """
+                    INSERT INTO prompts (name, description)
+                    VALUES ($1, $2)
+                    RETURNING id, name, description, created_at
+                    """,
+                    clean_name,
+                    description.strip(),
+                )
+            except asyncpg.UniqueViolationError as exc:
+                raise DuplicatePromptError(f"Prompt '{clean_name}' already exists.") from exc
+
+            p_data = dict(p_row)
+            prompt_id = p_data["id"]
+            versions_out: list[dict[str, Any]] = []
+            active_ver: int | None = None
+
+            if system_template is not None:
+                vars_list = variables if variables is not None else extract_variables(system_template)
+                v_row = await conn.fetchrow(
+                    """
+                    INSERT INTO prompt_versions (prompt_id, version, system_template, variables, note)
+                    VALUES ($1, 1, $2, $3::text[], $4)
+                    RETURNING id, prompt_id, version, system_template, variables, note, created_at
+                    """,
+                    prompt_id,
+                    system_template,
+                    vars_list,
+                    note.strip(),
+                )
+                v_data = dict(v_row)
+                if activate:
+                    await conn.execute(
+                        """
+                        INSERT INTO active_versions (prompt_id, version_id)
+                        VALUES ($1, $2)
+                        ON CONFLICT (prompt_id) DO UPDATE
+                        SET version_id = EXCLUDED.version_id, promoted_at = NOW()
+                        """,
+                        prompt_id,
+                        v_data["id"],
+                    )
+                    active_ver = 1
+                versions_out.append(
+                    {
+                        "id": str(v_data["id"]),
+                        "prompt_id": str(v_data["prompt_id"]),
+                        "version": int(v_data["version"]),
+                        "system_template": str(v_data["system_template"]),
+                        "variables": list(v_data.get("variables") or []),
+                        "note": str(v_data.get("note") or ""),
+                        "is_active": active_ver == 1,
+                        "created_at": v_data["created_at"].isoformat() if isinstance(v_data.get("created_at"), datetime) else v_data.get("created_at"),
+                    }
+                )
+
+    return {
+        "id": str(p_data["id"]),
+        "name": str(p_data["name"]),
+        "description": str(p_data.get("description") or ""),
+        "active_version": active_ver,
+        "created_at": p_data["created_at"].isoformat() if isinstance(p_data.get("created_at"), datetime) else p_data.get("created_at"),
+        "versions": versions_out,
+    }
+
+
+async def add_prompt_version(
+    pool,
+    prompt_name: str,
+    *,
+    system_template: str,
+    variables: list[str] | None = None,
+    note: str = "",
+) -> dict[str, Any] | None:
+    """Append next sequential version to an existing prompt, or return None if prompt does not exist."""
+    clean_name = prompt_name.strip()
+    vars_list = variables if variables is not None else extract_variables(system_template)
+
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            p_row = await conn.fetchrow(
+                "SELECT id FROM prompts WHERE name = $1 FOR UPDATE",
+                clean_name,
+            )
+            if p_row is None:
+                return None
+            prompt_id = p_row["id"]
+            next_version = await conn.fetchval(
+                "SELECT COALESCE(MAX(version), 0) + 1 FROM prompt_versions WHERE prompt_id = $1",
+                prompt_id,
+            )
+            v_row = await conn.fetchrow(
+                """
+                INSERT INTO prompt_versions (prompt_id, version, system_template, variables, note)
+                VALUES ($1, $2, $3, $4::text[], $5)
+                RETURNING id, prompt_id, version, system_template, variables, note, created_at
+                """,
+                prompt_id,
+                int(next_version),
+                system_template,
+                vars_list,
+                note.strip(),
+            )
+    v_data = dict(v_row)
+    return {
+        "id": str(v_data["id"]),
+        "prompt_id": str(v_data["prompt_id"]),
+        "version": int(v_data["version"]),
+        "system_template": str(v_data["system_template"]),
+        "variables": list(v_data.get("variables") or []),
+        "note": str(v_data.get("note") or ""),
+        "created_at": v_data["created_at"].isoformat() if isinstance(v_data.get("created_at"), datetime) else v_data.get("created_at"),
+    }
+
+
+async def promote_prompt_version(
+    pool,
+    prompt_name: str,
+    version: int,
+) -> dict[str, Any] | None:
+    """Set active version for prompt_name to version, or return None if not found."""
+    clean_name = prompt_name.strip()
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            row = await conn.fetchrow(
+                """
+                SELECT p.id AS prompt_id, p.name, pv.id AS version_id, pv.version
+                FROM prompts p
+                JOIN prompt_versions pv ON pv.prompt_id = p.id
+                WHERE p.name = $1 AND pv.version = $2
+                """,
+                clean_name,
+                int(version),
+            )
+            if row is None:
+                return None
+            r_data = dict(row)
+            av_row = await conn.fetchrow(
+                """
+                INSERT INTO active_versions (prompt_id, version_id, promoted_at)
+                VALUES ($1, $2, NOW())
+                ON CONFLICT (prompt_id) DO UPDATE
+                SET version_id = EXCLUDED.version_id, promoted_at = NOW()
+                RETURNING promoted_at
+                """,
+                r_data["prompt_id"],
+                r_data["version_id"],
+            )
+    av_data = dict(av_row) if av_row is not None else {}
+    promoted_at = av_data.get("promoted_at")
+    return {
+        "name": str(r_data["name"]),
+        "active_version": int(r_data["version"]),
+        "version_id": str(r_data["version_id"]),
+        "promoted_at": promoted_at.isoformat() if isinstance(promoted_at, datetime) else promoted_at,
+    }

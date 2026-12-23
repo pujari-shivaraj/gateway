@@ -4,7 +4,7 @@ import html
 import json
 import logging
 from pathlib import Path
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, quote_plus
 from uuid import UUID
 
 from fastapi import FastAPI, Request, Response
@@ -23,10 +23,15 @@ from control.auth import (
     verify_admin_token,
 )
 from control.queries import (
+    DuplicatePromptError,
+    add_prompt_version,
+    create_prompt_record,
     fetch_active_key_hashes_for_team,
     fetch_dashboard_data,
     fetch_trace_detail,
+    list_prompts_with_versions,
     normalize_window,
+    promote_prompt_version,
     update_team_cache_settings,
 )
 from shared.config import get_settings
@@ -41,6 +46,31 @@ class TeamCachePatchRequest(BaseModel):
 
     cache_threshold: float | None = Field(default=None, ge=0.0, le=1.0)
     cache_ttl_s: int | None = Field(default=None, ge=0)
+
+
+class PromptCreateRequest(BaseModel):
+    """Validated payload for POST /api/prompts."""
+
+    name: str = Field(min_length=1)
+    description: str = ""
+    system_template: str | None = None
+    variables: list[str] | None = None
+    note: str = ""
+    activate: bool = False
+
+
+class PromptVersionCreateRequest(BaseModel):
+    """Validated payload for POST /api/prompts/{name}/versions."""
+
+    system_template: str = Field(min_length=1)
+    variables: list[str] | None = None
+    note: str = ""
+
+
+class PromptPromoteRequest(BaseModel):
+    """Validated payload for POST /api/prompts/{name}/promote."""
+
+    version: int = Field(ge=1)
 
 TEMPLATES_DIR = Path(__file__).resolve().parent / "templates"
 templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
@@ -374,3 +404,236 @@ async def api_patch_team(request: Request, team_id: str) -> Response:
             logger.warning("Redis auth invalidation skipped for team=%s: %s", team_id, type(exc).__name__)
 
     return JSONResponse(status_code=200, content=updated)
+
+
+@app.get("/prompts", response_class=HTMLResponse)
+async def prompts_page(request: Request, msg: str = "") -> Response:
+    """Render the versioned prompt registry UI with side-by-side versions, diff, and Promote buttons."""
+    if not is_admin_authenticated(request):
+        return RedirectResponse(url="/login", status_code=303)
+
+    pool = await _get_db_pool(request)
+    prompts = await list_prompts_with_versions(pool)
+    return templates.TemplateResponse(
+        request=request,
+        name="prompts.html",
+        context={"prompts": prompts, "flash_msg": msg},
+    )
+
+
+@app.post("/prompts/create")
+async def prompts_create_form(request: Request) -> Response:
+    """Handle HTML form creation of a prompt (plus optional v1) from /prompts."""
+    if not is_admin_authenticated(request):
+        return RedirectResponse(url="/login", status_code=303)
+
+    raw_bytes = await request.body()
+    parsed = parse_qs(raw_bytes.decode("utf-8", errors="replace"), keep_blank_values=True)
+    name = (parsed.get("name") or [""])[0].strip()
+    description = (parsed.get("description") or [""])[0].strip()
+    system_template = (parsed.get("system_template") or [""])[0]
+    note = (parsed.get("note") or [""])[0].strip()
+
+    if not name or not system_template.strip():
+        return RedirectResponse(url="/prompts?msg=Name+and+system+template+are+required", status_code=303)
+
+    pool = await _get_db_pool(request)
+    try:
+        await create_prompt_record(
+            pool,
+            name=name,
+            description=description,
+            system_template=system_template,
+            note=note,
+            activate=True,
+        )
+    except DuplicatePromptError:
+        return RedirectResponse(url=f"/prompts?msg={quote_plus(f'Prompt {name} already exists')}", status_code=303)
+
+    return RedirectResponse(url=f"/prompts?msg={quote_plus(f'Created {name} v1')}", status_code=303)
+
+
+@app.post("/prompts/{prompt_name}/versions/add")
+async def prompts_add_version_form(request: Request, prompt_name: str) -> Response:
+    """Handle HTML form submission to add a new version to prompt_name."""
+    if not is_admin_authenticated(request):
+        return RedirectResponse(url="/login", status_code=303)
+
+    raw_bytes = await request.body()
+    parsed = parse_qs(raw_bytes.decode("utf-8", errors="replace"), keep_blank_values=True)
+    system_template = (parsed.get("system_template") or [""])[0]
+    note = (parsed.get("note") or [""])[0].strip()
+
+    if not system_template.strip():
+        return RedirectResponse(url="/prompts?msg=System+template+cannot+be+empty", status_code=303)
+
+    pool = await _get_db_pool(request)
+    created = await add_prompt_version(
+        pool,
+        prompt_name,
+        system_template=system_template,
+        note=note,
+    )
+    if created is None:
+        return RedirectResponse(url="/prompts?msg=Prompt+not+found", status_code=303)
+
+    msg_text = f"Added {prompt_name} v{created['version']}"
+    return RedirectResponse(url=f"/prompts?msg={quote_plus(msg_text)}", status_code=303)
+
+
+@app.post("/prompts/{prompt_name}/promote")
+async def prompts_promote_form(request: Request, prompt_name: str) -> Response:
+    """Handle Promote button form post from /prompts."""
+    if not is_admin_authenticated(request):
+        return RedirectResponse(url="/login", status_code=303)
+
+    raw_bytes = await request.body()
+    parsed = parse_qs(raw_bytes.decode("utf-8", errors="replace"), keep_blank_values=True)
+    raw_ver = (parsed.get("version") or [""])[0].strip()
+    if not raw_ver.isdigit():
+        return RedirectResponse(url="/prompts?msg=Invalid+version", status_code=303)
+
+    pool = await _get_db_pool(request)
+    promoted = await promote_prompt_version(pool, prompt_name, int(raw_ver))
+    if promoted is None:
+        return RedirectResponse(url="/prompts?msg=Prompt+version+not+found", status_code=303)
+
+    msg_text = f"Promoted {promoted['name']} to v{promoted['active_version']}"
+    return RedirectResponse(url=f"/prompts?msg={quote_plus(msg_text)}", status_code=303)
+
+
+@app.get("/api/prompts")
+async def api_list_prompts(request: Request) -> Response:
+    """List all prompts with their versions and active indicator (Bearer ADMIN_TOKEN or cookie)."""
+    if not is_admin_authenticated(request):
+        return unauthorized_json_response()
+
+    pool = await _get_db_pool(request)
+    prompts = await list_prompts_with_versions(pool)
+    return JSONResponse(status_code=200, content={"prompts": prompts})
+
+
+@app.post("/api/prompts")
+async def api_create_prompt(request: Request) -> Response:
+    """Create a prompt (and optional initial version) via ADMIN_TOKEN."""
+    if not is_admin_authenticated(request):
+        return unauthorized_json_response()
+
+    try:
+        raw_body = await request.json()
+        payload = PromptCreateRequest.model_validate(raw_body)
+    except (ValueError, ValidationError) as exc:
+        return JSONResponse(
+            status_code=422,
+            content={
+                "error": {
+                    "message": f"Invalid prompt payload: {exc}",
+                    "type": "invalid_request_error",
+                    "code": "invalid_request",
+                }
+            },
+        )
+
+    pool = await _get_db_pool(request)
+    try:
+        created = await create_prompt_record(
+            pool,
+            name=payload.name,
+            description=payload.description,
+            system_template=payload.system_template,
+            variables=payload.variables,
+            note=payload.note,
+            activate=payload.activate,
+        )
+    except DuplicatePromptError as exc:
+        return JSONResponse(
+            status_code=409,
+            content={
+                "error": {
+                    "message": str(exc),
+                    "type": "invalid_request_error",
+                    "code": "duplicate_prompt",
+                }
+            },
+        )
+    return JSONResponse(status_code=201, content=created)
+
+
+@app.post("/api/prompts/{prompt_name}/versions")
+async def api_add_prompt_version(request: Request, prompt_name: str) -> Response:
+    """Append a new sequential version to an existing prompt via ADMIN_TOKEN."""
+    if not is_admin_authenticated(request):
+        return unauthorized_json_response()
+
+    try:
+        raw_body = await request.json()
+        payload = PromptVersionCreateRequest.model_validate(raw_body)
+    except (ValueError, ValidationError) as exc:
+        return JSONResponse(
+            status_code=422,
+            content={
+                "error": {
+                    "message": f"Invalid version payload: {exc}",
+                    "type": "invalid_request_error",
+                    "code": "invalid_request",
+                }
+            },
+        )
+
+    pool = await _get_db_pool(request)
+    created = await add_prompt_version(
+        pool,
+        prompt_name,
+        system_template=payload.system_template,
+        variables=payload.variables,
+        note=payload.note,
+    )
+    if created is None:
+        return JSONResponse(
+            status_code=404,
+            content={
+                "error": {
+                    "message": f"Prompt '{prompt_name}' not found.",
+                    "type": "not_found_error",
+                    "code": "prompt_not_found",
+                }
+            },
+        )
+    return JSONResponse(status_code=201, content=created)
+
+
+@app.post("/api/prompts/{prompt_name}/promote")
+async def api_promote_prompt_version(request: Request, prompt_name: str) -> Response:
+    """Promote version n as active for prompt_name without redeploy (Bearer ADMIN_TOKEN or cookie)."""
+    if not is_admin_authenticated(request):
+        return unauthorized_json_response()
+
+    try:
+        raw_body = await request.json()
+        payload = PromptPromoteRequest.model_validate(raw_body)
+    except (ValueError, ValidationError) as exc:
+        return JSONResponse(
+            status_code=422,
+            content={
+                "error": {
+                    "message": f"Invalid promote payload: {exc}",
+                    "type": "invalid_request_error",
+                    "code": "invalid_request",
+                }
+            },
+        )
+
+    pool = await _get_db_pool(request)
+    promoted = await promote_prompt_version(pool, prompt_name, payload.version)
+    if promoted is None:
+        return JSONResponse(
+            status_code=404,
+            content={
+                "error": {
+                    "message": f"Prompt '{prompt_name}' version {payload.version} not found.",
+                    "type": "not_found_error",
+                    "code": "prompt_version_not_found",
+                }
+            },
+        )
+    return JSONResponse(status_code=200, content=promoted)

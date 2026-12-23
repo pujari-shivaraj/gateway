@@ -1,0 +1,279 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Tomato AI Platform — Prompt Registry</title>
+  <style>
+    :root {
+      --bg: #f8fafc;
+      --surface: #ffffff;
+      --border: #e2e8f0;
+      --text: #0f172a;
+      --muted: #64748b;
+      --accent: #dc2626;
+      --ok-bg: #ecfdf5;
+      --ok-fg: #065f46;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: system-ui, -apple-system, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+    }
+    header {
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+      padding: 0.9rem 1.5rem;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.75rem;
+    }
+    header h1 { margin: 0; font-size: 1.2rem; }
+    nav { display: flex; gap: 1rem; align-items: center; }
+    nav a { color: #1d4ed8; font-weight: 600; text-decoration: none; font-size: 0.9rem; }
+    nav a.active-nav { color: var(--accent); }
+    .container { max-width: 1320px; margin: 0 auto; padding: 1.25rem; }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 1rem 1.2rem;
+      margin-bottom: 1.25rem;
+    }
+    .flash {
+      padding: 0.7rem 1rem;
+      border-radius: 8px;
+      background: #eff6ff;
+      border: 1px solid #bfdbfe;
+      color: #1e40af;
+      margin-bottom: 1rem;
+      font-size: 0.9rem;
+    }
+    .prompt-head {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 0.5rem;
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 0.7rem;
+      margin-bottom: 0.9rem;
+    }
+    .versions-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+      gap: 0.9rem;
+      margin-bottom: 1rem;
+    }
+    .ver-card {
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 0.85rem;
+      background: #fafafa;
+      display: flex;
+      flex-direction: column;
+      gap: 0.55rem;
+    }
+    .ver-card.active {
+      border-color: #10b981;
+      background: #f0fdf4;
+    }
+    .ver-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 0.5rem;
+    }
+    .badge {
+      display: inline-block;
+      padding: 0.15rem 0.55rem;
+      border-radius: 999px;
+      font-size: 0.75rem;
+      font-weight: 700;
+      background: #e2e8f0;
+      color: #334155;
+    }
+    .badge.active { background: var(--ok-bg); color: var(--ok-fg); border: 1px solid #6ee7b7; }
+    pre.tpl {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 0.75rem;
+      border-radius: 6px;
+      font-size: 0.82rem;
+      white-space: pre-wrap;
+      word-break: break-word;
+      margin: 0;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    }
+    .diff-box {
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 0.7rem 0.85rem;
+      background: #fff;
+      margin-bottom: 0.75rem;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.8rem;
+      overflow-x: auto;
+    }
+    .diff-line { white-space: pre-wrap; word-break: break-word; padding: 0.08rem 0.35rem; border-radius: 3px; }
+    .diff-line.add { background: #dcfce7; color: #166534; }
+    .diff-line.del { background: #fee2e2; color: #991b1b; }
+    .diff-line.hdr { color: #64748b; font-weight: 700; }
+    button.btn {
+      padding: 0.45rem 0.85rem;
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      font-size: 0.84rem;
+      font-weight: 600;
+      cursor: pointer;
+      background: #0f172a;
+      color: #fff;
+    }
+    button.btn.ghost { background: #fff; color: var(--muted); }
+    .small { font-size: 0.8rem; color: var(--muted); }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+    form.inline-add {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      gap: 0.6rem;
+      align-items: end;
+      border-top: 1px solid var(--border);
+      padding-top: 0.85rem;
+      margin-top: 0.5rem;
+    }
+    input[type="text"], textarea {
+      width: 100%;
+      padding: 0.45rem 0.6rem;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      font-size: 0.86rem;
+      font-family: inherit;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div style="display:flex;align-items:center;gap:1.5rem;flex-wrap:wrap;">
+      <h1>Tomato AI Platform &mdash; Prompt Registry</h1>
+      <nav>
+        <a href="/dashboard">Observability</a>
+        <a href="/prompts" class="active-nav">Prompt Registry</a>
+      </nav>
+    </div>
+    <form method="post" action="/logout">
+      <button class="btn ghost" type="submit">Sign Out</button>
+    </form>
+  </header>
+
+  <main class="container">
+    {% if flash_msg %}
+    <div class="flash">{{ flash_msg }}</div>
+    {% endif %}
+
+    {% for prompt in prompts %}
+    <section class="card" aria-label="Prompt {{ prompt.name }}">
+      <div class="prompt-head">
+        <div>
+          <h2 style="margin:0;">{{ prompt.name }}</h2>
+          {% if prompt.description %}
+          <div class="small">{{ prompt.description }}</div>
+          {% endif %}
+        </div>
+        <div>
+          {% if prompt.active_version %}
+          <span class="badge active">Active: v{{ prompt.active_version }}</span>
+          {% else %}
+          <span class="badge">No active version</span>
+          {% endif %}
+        </div>
+      </div>
+
+      <div class="versions-grid">
+        {% for ver in prompt.versions %}
+        <div class="ver-card {% if ver.is_active %}active{% endif %}">
+          <div class="ver-top">
+            <div>
+              <strong>v{{ ver.version }}</strong>
+              {% if ver.is_active %}
+              <span class="badge active">Active</span>
+              {% endif %}
+            </div>
+            <form method="post" action="/prompts/{{ prompt.name | urlencode }}/promote">
+              <input type="hidden" name="version" value="{{ ver.version }}" />
+              <button class="btn" type="submit">
+                {% if ver.is_active %}Re-promote{% else %}Promote v{{ ver.version }}{% endif %}
+              </button>
+            </form>
+          </div>
+          {% if ver.note %}
+          <div class="small">{{ ver.note }}</div>
+          {% endif %}
+          <div class="small">Variables: <span class="mono">{{ ver.variables | join(", ") or "none" }}</span></div>
+          <pre class="tpl">{{ ver.system_template }}</pre>
+        </div>
+        {% endfor %}
+      </div>
+
+      {% for d in prompt.diffs %}
+      <div class="diff-box">
+        <div class="small" style="margin-bottom:0.3rem;font-weight:700;">Diff: v{{ d.from_version }} &rarr; v{{ d.to_version }}</div>
+        {% for ln in d.lines %}
+        <div class="diff-line {{ ln.kind }}">{{ ln.text }}</div>
+        {% else %}
+        <div class="small">No textual differences.</div>
+        {% endfor %}
+      </div>
+      {% endfor %}
+
+      <form class="inline-add" method="post" action="/prompts/{{ prompt.name | urlencode }}/versions/add">
+        <div>
+          <label class="small" for="tpl-{{ prompt.name }}">New Version Template (use {{ '{{var}}' }})</label>
+          <textarea id="tpl-{{ prompt.name }}" name="system_template" rows="2" placeholder="System prompt with {{ '{{policy}}' }}..." required></textarea>
+        </div>
+        <div>
+          <label class="small" for="note-{{ prompt.name }}">Note</label>
+          <input id="note-{{ prompt.name }}" name="note" type="text" placeholder="Change summary" />
+        </div>
+        <div>
+          <button class="btn" type="submit">Add Version</button>
+        </div>
+      </form>
+    </section>
+    {% else %}
+    <section class="card">
+      <p class="small">No prompts seeded yet. Create one below or run <code>python scripts/seed.py</code>.</p>
+    </section>
+    {% endfor %}
+
+    <section class="card">
+      <h2 style="margin-top:0;">Create Prompt</h2>
+      <form class="inline-add" style="border-top:none;padding-top:0;" method="post" action="/prompts/create">
+        <div>
+          <label class="small" for="new-name">Name</label>
+          <input id="new-name" name="name" type="text" placeholder="refund-agent" required />
+        </div>
+        <div>
+          <label class="small" for="new-desc">Description</label>
+          <input id="new-desc" name="description" type="text" placeholder="Tomato refund resolution agent prompt" />
+        </div>
+        <div>
+          <label class="small" for="new-tpl">Initial v1 Template</label>
+          <textarea id="new-tpl" name="system_template" rows="2" placeholder="System prompt..." required></textarea>
+        </div>
+        <div>
+          <label class="small" for="new-note">Note</label>
+          <input id="new-note" name="note" type="text" placeholder="Initial friendly version" />
+        </div>
+        <div>
+          <button class="btn" type="submit">Create &amp; Activate v1</button>
+        </div>
+      </form>
+    </section>
+  </main>
+</body>
+</html>

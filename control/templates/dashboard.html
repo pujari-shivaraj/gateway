@@ -131,7 +131,13 @@
 </head>
 <body>
   <header>
-    <h1>Tomato AI Platform &mdash; Gateway Observability</h1>
+    <div style="display:flex;align-items:center;gap:1.5rem;flex-wrap:wrap;">
+      <h1>Tomato AI Platform &mdash; Gateway Observability</h1>
+      <nav style="display:flex;gap:1rem;">
+        <a href="/dashboard" style="font-weight:600;color:var(--accent);">Observability</a>
+        <a href="/prompts" style="font-weight:600;">Prompt Registry</a>
+      </nav>
+    </div>
     <form method="post" action="/logout">
       <button class="btn ghost" type="submit">Sign Out</button>
     </form>

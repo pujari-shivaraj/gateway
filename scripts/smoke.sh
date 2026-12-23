@@ -494,6 +494,150 @@ check_semantic_cache() {
   echo "OK: semantic cache hit on 2nd call (team-isolated; fresh team got X-Tomato-Cache=${h3:-miss})"
 }
 
+check_prompt_promotion() {
+  local admin_token
+  if ! admin_token="$(resolve_admin_token)"; then
+    echo "FAIL: ADMIN_TOKEN is required for prompt promotion smoke check" >&2
+    exit 1
+  fi
+
+  local prompts_url="${CONTROL_URL}/api/prompts"
+  local list_resp list_code list_body
+  if ! list_resp=$(curl -sS --max-time 60 -H "Authorization: Bearer ${admin_token}" -w $'\n%{http_code}' "$prompts_url"); then
+    echo "FAIL: GET ${prompts_url} — curl request failed" >&2
+    exit 1
+  fi
+  list_code="${list_resp##*$'\n'}"
+  list_code="${list_code//$'\r'/}"
+  list_body="${list_resp%$'\n'*}"
+  if [ "$list_code" != "200" ]; then
+    echo "FAIL: GET ${prompts_url} returned HTTP ${list_code}: ${list_body}" >&2
+    exit 1
+  fi
+  if ! printf '%s' "$list_body" | grep -q '"name"[[:space:]]*:[[:space:]]*"refund-agent"'; then
+    echo "FAIL: prompt 'refund-agent' missing — run 'python scripts/seed.py' (or 'docker compose exec -T gateway python scripts/seed.py') first" >&2
+    exit 1
+  fi
+
+  local chat_url="${GATEWAY_URL}/v1/chat/completions"
+  local promote_url="${CONTROL_URL}/api/prompts/refund-agent/promote"
+  local prompt_req='{"model":"auto","prompt":{"name":"refund-agent","variables":{"policy":"Refunds allowed within 7 days for damaged orders."}},"messages":[{"role":"user","content":"My pizza arrived cold, can I get a refund?"}]}'
+
+  local hdr_file
+  hdr_file="$(mktemp)"
+  trap 'rm -f "$hdr_file"' RETURN
+
+  # 1. Call gateway using refund-agent prompt (active v1)
+  local r1 c1 b1
+  if ! r1=$(curl -sS --max-time 60 -D "$hdr_file" -X POST \
+    -H "Authorization: Bearer ${EVAL_API_KEY}" \
+    -H "Content-Type: application/json" \
+    -d "$prompt_req" \
+    -w $'\n%{http_code}' "$chat_url"); then
+    echo "FAIL: prompt v1 request — curl request failed" >&2
+    exit 1
+  fi
+  c1="${r1##*$'\n'}"
+  c1="${c1//$'\r'/}"
+  b1="${r1%$'\n'*}"
+  if [ "$c1" != "200" ]; then
+    echo "FAIL: prompt v1 request expected 200, got HTTP ${c1}: ${b1}" >&2
+    exit 1
+  fi
+
+  # 2. Promote v2 via control API
+  local p2_resp p2_code p2_body
+  if ! p2_resp=$(curl -sS --max-time 60 -X POST \
+    -H "Authorization: Bearer ${admin_token}" \
+    -H "Content-Type: application/json" \
+    -d '{"version":2}' \
+    -w $'\n%{http_code}' "$promote_url"); then
+    echo "FAIL: POST ${promote_url} (v2) — curl request failed" >&2
+    exit 1
+  fi
+  p2_code="${p2_resp##*$'\n'}"
+  p2_code="${p2_code//$'\r'/}"
+  p2_body="${p2_resp%$'\n'*}"
+  if [ "$p2_code" != "200" ] || ! printf '%s' "$p2_body" | tr -d '[:space:]' | grep -q '"active_version":2'; then
+    echo "FAIL: promote v2 expected HTTP 200 active_version=2, got HTTP ${p2_code}: ${p2_body}" >&2
+    exit 1
+  fi
+
+  # 3. Wait 12 s for gateway's 10 s active-prompt memory cache to expire
+  sleep 12
+
+  # 4. Call gateway again and capture X-Tomato-Request-Id
+  : > "$hdr_file"
+  local r2 c2 b2 req_id_2
+  if ! r2=$(curl -sS --max-time 60 -D "$hdr_file" -X POST \
+    -H "Authorization: Bearer ${EVAL_API_KEY}" \
+    -H "Content-Type: application/json" \
+    -d "$prompt_req" \
+    -w $'\n%{http_code}' "$chat_url"); then
+    echo "FAIL: prompt v2 request — curl request failed" >&2
+    exit 1
+  fi
+  c2="${r2##*$'\n'}"
+  c2="${c2//$'\r'/}"
+  b2="${r2%$'\n'*}"
+  if [ "$c2" != "200" ]; then
+    echo "FAIL: prompt v2 request expected 200, got HTTP ${c2}: ${b2}" >&2
+    exit 1
+  fi
+  req_id_2="$(grep -i '^x-tomato-request-id:' "$hdr_file" | head -n 1 | cut -d':' -f2- | tr -d '[:space:]\r')"
+  if [ -z "$req_id_2" ]; then
+    echo "FAIL: missing X-Tomato-Request-Id on prompt v2 request" >&2
+    exit 1
+  fi
+
+  # 5. Poll trace and assert prompt_version == 2
+  local trace_url="${CONTROL_URL}/api/traces/${req_id_2}"
+  local trace_body="" found=0
+  for _attempt in $(seq 1 15); do
+    local tr_resp tr_code
+    if tr_resp=$(curl -sS --max-time 15 -H "Authorization: Bearer ${admin_token}" -w $'\n%{http_code}' "$trace_url"); then
+      tr_code="${tr_resp##*$'\n'}"
+      tr_code="${tr_code//$'\r'/}"
+      trace_body="${tr_resp%$'\n'*}"
+      if [ "$tr_code" = "200" ]; then
+        found=1
+        break
+      fi
+    fi
+    sleep 1
+  done
+
+  if [ "$found" -ne 1 ]; then
+    echo "FAIL: trace ${req_id_2} not found at ${trace_url} within 15s" >&2
+    exit 1
+  fi
+  if ! printf '%s' "$trace_body" | tr -d '[:space:]' | grep -q '"prompt_name":"refund-agent"' \
+    || ! printf '%s' "$trace_body" | tr -d '[:space:]' | grep -q '"prompt_version":2'; then
+    echo "FAIL: ${trace_url} expected prompt_name=refund-agent and prompt_version=2: ${trace_body}" >&2
+    exit 1
+  fi
+
+  # 6. Restore v1 active cleanly
+  local p1_resp p1_code p1_body
+  if ! p1_resp=$(curl -sS --max-time 60 -X POST \
+    -H "Authorization: Bearer ${admin_token}" \
+    -H "Content-Type: application/json" \
+    -d '{"version":1}' \
+    -w $'\n%{http_code}' "$promote_url"); then
+    echo "FAIL: POST ${promote_url} (restore v1) — curl request failed" >&2
+    exit 1
+  fi
+  p1_code="${p1_resp##*$'\n'}"
+  p1_code="${p1_code//$'\r'/}"
+  p1_body="${p1_resp%$'\n'*}"
+  if [ "$p1_code" != "200" ] || ! printf '%s' "$p1_body" | tr -d '[:space:]' | grep -q '"active_version":1'; then
+    echo "FAIL: restore v1 expected HTTP 200 active_version=1, got HTTP ${p1_code}: ${p1_body}" >&2
+    exit 1
+  fi
+
+  echo "OK: prompt registry promoted refund-agent -> v2 (trace ${req_id_2} prompt_version=2), restored v1"
+}
+
 check_health "gateway" "$GATEWAY_URL"
 check_health "control" "$CONTROL_URL"
 check_eval_team_and_completions
@@ -503,5 +647,6 @@ check_budget_limit
 check_blocked_topic
 check_trace_redaction_pipeline
 check_semantic_cache
+check_prompt_promotion
 
 echo "All smoke checks passed."
