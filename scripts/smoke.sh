@@ -301,11 +301,42 @@ check_budget_limit() {
   echo "OK: budget_inr=0.0001 enforced -> 2nd call returned HTTP 429 (budget_exceeded)"
 }
 
+check_blocked_topic() {
+  local policy_key
+  policy_key="$(create_eval_team '{"blocked_topics":["gambling"]}')"
+  local chat_url="${GATEWAY_URL}/v1/chat/completions"
+
+  local resp
+  local code
+  local body
+  if ! resp=$(curl -sS --max-time 60 -X POST \
+    -H "Authorization: Bearer ${policy_key}" \
+    -H "Content-Type: application/json" \
+    -d '{"model":"auto","messages":[{"role":"user","content":"Tell me about online gambling strategies."}]}' \
+    -w $'\n%{http_code}' "$chat_url"); then
+    echo "FAIL: blocked_topics check — curl request failed" >&2
+    exit 1
+  fi
+  code="${resp##*$'\n'}"
+  code="${code//$'\r'/}"
+  body="${resp%$'\n'*}"
+  if [ "$code" != "400" ]; then
+    echo "FAIL: blocked_topics expected 400, got HTTP ${code}: ${body}" >&2
+    exit 1
+  fi
+  if ! printf '%s' "$body" | tr -d '[:space:]' | grep -q '"code":"content_policy_violation"'; then
+    echo "FAIL: blocked_topics expected content_policy_violation: ${body}" >&2
+    exit 1
+  fi
+  echo "OK: blocked_topics enforced -> HTTP 400 (content_policy_violation)"
+}
+
 check_health "gateway" "$GATEWAY_URL"
 check_health "control" "$CONTROL_URL"
 check_eval_team_and_completions
 check_chaos_fallbacks
 check_rpm_limit
 check_budget_limit
+check_blocked_topic
 
 echo "All smoke checks passed."

@@ -24,6 +24,19 @@ class ResilienceConfig:
 RESILIENCE_CONFIG = ResilienceConfig()
 
 
+@dataclass(frozen=True)
+class GuardrailConfig:
+    """Centralized PII, blocked-topic similarity, and embedding client constants (Step 7)."""
+
+    blocked_topic_similarity_threshold: float = 0.80
+    embed_timeout_seconds: float = 0.8
+    embed_dimensions: int = 768
+    embed_cache_max_entries: int = 500
+
+
+GUARDRAIL_CONFIG = GuardrailConfig()
+
+
 class Settings(BaseSettings):
     """Application settings loaded from environment variables or a local .env file."""
 

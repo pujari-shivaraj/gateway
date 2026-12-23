@@ -15,14 +15,17 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from gateway.auth import require_team
 from gateway.errors import GatewayError
 from gateway.limits import charge_usage, check_limits
+from gateway.policy import check_blocked_topics
 from gateway.providers.base import Provider, ProviderError
 from gateway.providers.mock import MockProvider
 from gateway.providers.openai_compat import OpenAICompatProvider, create_shared_http_client
 from gateway.resilience import call_with_fallback, parse_chaos_header
 from gateway.router import candidates, configured_provider_keys, record_provider_ttft, sync_latency_stats
+from gateway.schema import consume_buffered_stream, enforce_response_schema, parse_response_format
 from shared.breaker import CircuitBreaker
 from shared.config import RESILIENCE_CONFIG, Settings, get_settings
 from shared.models import Team
+from shared.pii import redact_messages
 from shared.pricing import cost_inr
 
 router = APIRouter(tags=["chat"])
@@ -59,6 +62,8 @@ class RequestContext:
     cost_inr: float = 0.0
     cache_hit: bool = False
     fallbacks: int = 0
+    redactions: dict[str, int] = field(default_factory=dict)
+    schema_repaired: bool = False
     status: int = 200
     error: str | None = None
     rate_limit_headers: dict[str, str] = field(default_factory=dict)
@@ -209,6 +214,8 @@ async def _build_non_streaming_response(
     provider_ms: float | None,
     redis_client,
     background_tasks: BackgroundTasks,
+    *,
+    force_usage_estimated: bool = False,
 ) -> JSONResponse:
     """Normalize non-streaming response model/usage, compute cost, and schedule background tasks."""
     ctx.provider_ms = provider_ms
@@ -217,7 +224,7 @@ async def _build_non_streaming_response(
     extracted = _extract_provider_usage(result.get("usage"))
     if extracted is not None:
         ctx.tokens_in, ctx.tokens_out, ctx.tokens_total = extracted
-        ctx.usage_estimated = False
+        ctx.usage_estimated = force_usage_estimated
     else:
         ctx.tokens_in = _estimate_prompt_tokens(body.messages)
         ctx.tokens_out = _estimate_tokens(_count_completion_chars(result))
@@ -375,13 +382,106 @@ def _build_streaming_response(
     )
 
 
+def _build_buffered_schema_streaming_response(
+    result: dict[str, Any],
+    body: ChatCompletionRequest,
+    ctx: RequestContext,
+    settings: Settings,
+    provider_ms: float | None,
+    redis_client,
+    background_tasks: BackgroundTasks,
+    *,
+    force_usage_estimated: bool = False,
+) -> StreamingResponse:
+    """Emit a validated/repaired completion as OpenAI-compatible SSE chunks."""
+    client_wants_usage = bool((body.stream_options or {}).get("include_usage", False))
+    stable_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
+    created = int(time.time())
+
+    extracted = _extract_provider_usage(result.get("usage"))
+    if extracted is not None:
+        ctx.tokens_in, ctx.tokens_out, ctx.tokens_total = extracted
+        ctx.usage_estimated = force_usage_estimated
+    else:
+        ctx.tokens_in = _estimate_prompt_tokens(body.messages)
+        ctx.tokens_out = _estimate_tokens(_count_completion_chars(result))
+        ctx.tokens_total = ctx.tokens_in + ctx.tokens_out
+        ctx.usage_estimated = True
+
+    ctx.provider_ms = provider_ms
+    ctx.cost_inr = cost_inr(ctx.model_used, ctx.tokens_in, ctx.tokens_out, settings.USD_INR_RATE)
+    ctx.ttft_ms = (time.monotonic() - ctx.started_at) * 1000.0
+    ctx.total_ms = ctx.ttft_ms
+
+    choice = (result.get("choices") or [{}])[0]
+    msg = choice.get("message") or {}
+    content = str(msg.get("content") or "")
+    finish_reason = str(choice.get("finish_reason") or "stop")
+
+    async def event_generator() -> AsyncIterator[str]:
+        if content:
+            chunk_content = {
+                "id": stable_id,
+                "object": "chat.completion.chunk",
+                "created": created,
+                "model": body.model,
+                "choices": [{"index": 0, "delta": {"role": "assistant", "content": content}, "finish_reason": None}],
+            }
+            yield f"data: {json.dumps(chunk_content)}\n\n"
+        chunk_stop = {
+            "id": stable_id,
+            "object": "chat.completion.chunk",
+            "created": created,
+            "model": body.model,
+            "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
+        }
+        yield f"data: {json.dumps(chunk_stop)}\n\n"
+        if client_wants_usage:
+            chunk_usage = {
+                "id": stable_id,
+                "object": "chat.completion.chunk",
+                "created": created,
+                "model": body.model,
+                "choices": [],
+                "usage": {
+                    "prompt_tokens": ctx.tokens_in,
+                    "completion_tokens": ctx.tokens_out,
+                    "total_tokens": ctx.tokens_total,
+                },
+            }
+            yield f"data: {json.dumps(chunk_usage)}\n\n"
+        yield "data: [DONE]\n\n"
+
+    background_tasks.add_task(
+        _record_latency_background, ctx.provider, provider_ms, redis_client
+    )
+    background_tasks.add_task(
+        charge_usage,
+        redis_client,
+        ctx.team.id,
+        tokens_total=ctx.tokens_total or 0,
+        cost_inr_amount=ctx.cost_inr,
+    )
+    headers = {
+        **_tomato_headers(ctx, include_cost=False),
+        "Cache-Control": "no-cache",
+        "X-Accel-Buffering": "no",
+    }
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers=headers,
+        background=background_tasks,
+    )
+
+
 @router.post("/v1/chat/completions")
 async def chat_completions(
     request: Request,
     background_tasks: BackgroundTasks,
     team: Team = Depends(require_team),
 ):
-    """OpenAI-compatible /v1/chat/completions with limits, routing, retries, breaker, and chaos."""
+    """OpenAI-compatible /v1/chat/completions with limits, guardrails, routing, retries, and SSE."""
     redis_client = getattr(request.app.state, "redis", None)
     rate_limit_headers = await check_limits(redis_client, team)
 
@@ -396,9 +496,20 @@ async def chat_completions(
             code="invalid_request",
         ) from exc
 
+    schema_spec = parse_response_format(raw_payload.get("response_format"))
     settings = getattr(request.app.state, "settings", None) or get_settings()
     http_client = _get_http_client(request)
     breaker = _get_breaker(request)
+
+    # Redact PII before any message text leaves the gateway (including blocked-topic embeddings).
+    redacted_messages, redactions = redact_messages(body.messages)
+    upstream_payload = {**raw_payload, "messages": redacted_messages}
+    await check_blocked_topics(
+        redacted_messages,
+        team,
+        http_client=http_client,
+        settings=settings,
+    )
 
     candidate_list = candidates(team, body.model, settings)
     if not candidate_list:
@@ -418,21 +529,57 @@ async def chat_completions(
         request_id=f"req_{uuid.uuid4().hex[:16]}",
         team=team,
         model_requested=body.model,
+        redactions=redactions,
         rate_limit_headers=rate_limit_headers,
     )
     request.state.ctx = ctx
 
+    provider_factory = _make_provider_factory(settings, http_client)
     outcome = await call_with_fallback(
         ctx,
-        raw_payload,
+        upstream_payload,
         candidate_list,
         breaker=breaker,
-        provider_factory=_make_provider_factory(settings, http_client),
+        provider_factory=provider_factory,
         chaos_providers=chaos_providers,
     )
 
     if body.stream:
         assert outcome.stream_iter is not None
+        if schema_spec is not None:
+            schema_mode, schema_obj = schema_spec
+            buffered_resp, buffered_ms = await consume_buffered_stream(
+                outcome.first_chunk,
+                outcome.stream_iter,
+                provider_name=outcome.provider_name,
+                model_id=outcome.model_id,
+                breaker=breaker,
+                is_probe=outcome.is_probe,
+                provider_ttft_ms=outcome.provider_ms,
+            )
+            validated_resp, total_ms, force_est = await enforce_response_schema(
+                ctx,
+                upstream_payload,
+                buffered_resp,
+                mode=schema_mode,
+                schema=schema_obj,
+                provider=provider_factory(outcome.provider_name),
+                model_id=outcome.model_id,
+                breaker=breaker,
+                is_probe=False,
+                provider_ms=buffered_ms,
+            )
+            return _build_buffered_schema_streaming_response(
+                validated_resp,
+                body,
+                ctx,
+                settings,
+                total_ms,
+                redis_client,
+                background_tasks,
+                force_usage_estimated=force_est,
+            )
+
         return _build_streaming_response(
             outcome.first_chunk,
             outcome.stream_iter,
@@ -447,12 +594,31 @@ async def chat_completions(
         )
 
     assert outcome.response is not None
+    final_resp = outcome.response
+    provider_ms = outcome.provider_ms
+    force_est = False
+    if schema_spec is not None:
+        schema_mode, schema_obj = schema_spec
+        final_resp, provider_ms, force_est = await enforce_response_schema(
+            ctx,
+            upstream_payload,
+            final_resp,
+            mode=schema_mode,
+            schema=schema_obj,
+            provider=provider_factory(outcome.provider_name),
+            model_id=outcome.model_id,
+            breaker=breaker,
+            is_probe=False,
+            provider_ms=provider_ms,
+        )
+
     return await _build_non_streaming_response(
-        outcome.response,
+        final_resp,
         body,
         ctx,
         settings,
-        outcome.provider_ms,
+        provider_ms,
         redis_client,
         background_tasks,
+        force_usage_estimated=force_est,
     )
