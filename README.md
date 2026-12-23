@@ -160,10 +160,10 @@ Report generator: [scripts/overhead_report.py](file:///g:/gateway/scripts/overhe
 
 | Run | Requests | Throughput | Error Rate | Overhead p50 | Overhead p95 | TTFT p50 | Total p95 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Render Free (`0.1 CPU`, `10 VUs`, `1m`)** | 491 | 8.12 req/s | 0.00% | 398.18 ms | 442.77 ms | 898.62 ms | 945.30 ms |
+| **Render Free (`0.1 CPU`, `10 VUs`, `1m`)** | 583 | 9.61 req/s | 0.00% | 198.44 ms | 229.19 ms | 698.55 ms | 730.39 ms |
 
 > [!NOTE]
-> Render's free tier allocates **`0.1` shared vCPU** per web service and communicates across regions with Upstash Redis (`check_limits` WAN RTT) while sharing CPU with `worker/main.py`, so free-tier overhead sits around ~400 ms and is not expected to meet `< 50 ms` (local multi-core laptop numbers above verify `< 50 ms` gateway code overhead). Note also this Render measurement was captured prior to pushing Step 14's `uvloop`/`httptools`/1-pipeline optimization commit.
+> Render's free tier allocates **`0.1` shared vCPU** per web service and shares CPU with `worker/main.py` while talking to Upstash Redis (`check_limits` RTT), so live free-tier gateway overhead is **`229.19 ms` p95** (`1,166 / 1,166` k6 checks passed, `0.00%` errors) and is not expected to meet `< 50 ms` (local multi-core laptop numbers above verify `< 50 ms` gateway code overhead). Comparing against the pre-optimization live baseline (`491` reqs, `398.18 ms` p50 / `442.77 ms` p95), Step 14 cut live Render gateway overhead nearly in half (`-48%` p95).
 
 ```powershell
 # Reproduce locally (after starting docker compose and creating a mock-policy team key):

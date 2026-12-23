@@ -138,7 +138,7 @@ def test_loadtest_script_ci_workflow_and_readme_sections_present() -> None:
         "EVAL_HOOKS_ENABLED",
         "AGENT_API_KEY",
         "44.24 ms",
-        "442.77 ms",
+        "229.19 ms",
         "What breaks first at 10x traffic",
         "G3 (Shadow traffic)",
     ):
