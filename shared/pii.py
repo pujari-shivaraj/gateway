@@ -142,7 +142,8 @@ def redact_messages(messages: list[dict[str, Any]]) -> tuple[list[dict[str, Any]
             cleaned_messages.append(msg)
             continue
 
-        updated = deepcopy(msg)
+        has_nested_calls = isinstance(msg.get("tool_calls"), list) or isinstance(msg.get("function_call"), dict)
+        updated = deepcopy(msg) if has_nested_calls else dict(msg)
         if "content" in updated and updated["content"] is not None:
             updated["content"] = _redact_content(updated["content"], total_counts)
 

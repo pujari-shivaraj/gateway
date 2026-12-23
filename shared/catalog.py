@@ -1,6 +1,7 @@
 """Model catalog built from configured provider model lists and shared/pricing.py; read on hot-path routing."""
 
 from dataclasses import dataclass
+from functools import lru_cache
 
 from shared.config import Settings
 from shared.pricing import get_model_pricing
@@ -30,12 +31,13 @@ def _parse_models(raw_models: str) -> list[str]:
     return [item.strip() for item in raw_models.split(",") if item.strip()]
 
 
-def build_catalog(settings: Settings) -> list[CatalogEntry]:
-    """Build the ordered model catalog from GROQ_MODELS, GEMINI_MODELS, and OPENROUTER_MODELS."""
+@lru_cache(maxsize=16)
+def _build_catalog_cached(groq_models: str, gemini_models: str, openrouter_models: str) -> tuple[CatalogEntry, ...]:
+    """Build and cache immutable catalog entries keyed by model CSV strings."""
     provider_sources = (
-        ("groq", settings.GROQ_MODELS),
-        ("gemini", settings.GEMINI_MODELS),
-        ("openrouter", settings.OPENROUTER_MODELS),
+        ("groq", groq_models),
+        ("gemini", gemini_models),
+        ("openrouter", openrouter_models),
     )
     entries: list[CatalogEntry] = []
     for provider_name, raw_models in provider_sources:
@@ -50,7 +52,18 @@ def build_catalog(settings: Settings) -> list[CatalogEntry]:
                     quality_rank=int(pricing["quality_rank"]),
                 )
             )
-    return entries
+    return tuple(entries)
+
+
+def build_catalog(settings: Settings) -> list[CatalogEntry]:
+    """Build the ordered model catalog from GROQ_MODELS, GEMINI_MODELS, and OPENROUTER_MODELS."""
+    return list(
+        _build_catalog_cached(
+            settings.GROQ_MODELS,
+            settings.GEMINI_MODELS,
+            settings.OPENROUTER_MODELS,
+        )
+    )
 
 
 def find_catalog_entry(catalog: list[CatalogEntry], model_id: str) -> CatalogEntry | None:

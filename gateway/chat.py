@@ -36,6 +36,7 @@ from gateway.traces import (
     RequestContext,
     build_trace_event,
     emit_trace_event,
+    emit_usage_and_trace_event,
     extract_prompt_preview,
     extract_response_preview,
 )
@@ -50,8 +51,8 @@ from shared.templates import MissingPromptVariableError, render_template
 router = APIRouter(tags=["chat"])
 
 
-def init_request_context(request: Request) -> RequestContext:
-    """Create RequestContext before auth so even 401/429 responses emit trace events."""
+async def init_request_context(request: Request) -> RequestContext:
+    """Create RequestContext async (no threadpool) before auth so all outcomes emit traces."""
     raw_session = (request.headers.get("x-tomato-session") or "").strip()
     ctx = RequestContext(
         request_id=f"req_{uuid.uuid4().hex[:16]}",
@@ -208,7 +209,7 @@ def _format_sse_chunk(
             return None
         chunk.pop("usage", None)
 
-    return f"data: {json.dumps(chunk)}\n\n"
+    return f"data: {json.dumps(chunk, separators=(',', ':'))}\n\n"
 
 
 async def _record_latency_background(
@@ -402,20 +403,20 @@ async def _build_non_streaming_response(
     ctx.cost_inr = cost_inr(ctx.model_used, ctx.tokens_in, ctx.tokens_out, settings.USD_INR_RATE)
     ctx.total_ms = (time.monotonic() - ctx.started_at) * 1000.0
     ctx.response_preview = extract_response_preview(response=result)
-    background_tasks.add_task(
-        _record_latency_background, ctx.provider, provider_ms, redis_client
-    )
-    if ctx.team is not None:
+    if ctx.provider != "mock":
         background_tasks.add_task(
-            charge_usage,
-            redis_client,
-            ctx.team.id,
-            tokens_total=ctx.tokens_total or 0,
-            cost_inr_amount=ctx.cost_inr,
+            _record_latency_background, ctx.provider, provider_ms, redis_client
         )
     if not ctx.trace_emitted:
         ctx.trace_emitted = True
-        background_tasks.add_task(emit_trace_event, redis_client, build_trace_event(ctx))
+        background_tasks.add_task(
+            emit_usage_and_trace_event,
+            redis_client,
+            build_trace_event(ctx),
+            team_id=ctx.team.id if ctx.team is not None else None,
+            tokens_total=ctx.tokens_total or 0,
+            cost_inr_amount=ctx.cost_inr,
+        )
     return JSONResponse(
         status_code=200,
         content=result,
@@ -432,6 +433,7 @@ def _schedule_stream_trace(
     completed_cleanly: bool,
     content_text: str = "",
     tool_names: list[str] | None = None,
+    charge_usage_in_pipeline: bool = False,
 ) -> None:
     """Finalize ctx timing/preview and emit trace event once from a stream generator finally block."""
     if ctx.trace_emitted:
@@ -449,7 +451,17 @@ def _schedule_stream_trace(
         )
     trace_event = build_trace_event(ctx)
     if completed_cleanly:
-        background_tasks.add_task(emit_trace_event, redis_client, trace_event)
+        if charge_usage_in_pipeline:
+            background_tasks.add_task(
+                emit_usage_and_trace_event,
+                redis_client,
+                trace_event,
+                team_id=ctx.team.id if ctx.team is not None else None,
+                tokens_total=ctx.tokens_total or 0,
+                cost_inr_amount=ctx.cost_inr,
+            )
+        else:
+            background_tasks.add_task(emit_trace_event, redis_client, trace_event)
     else:
         try:
             asyncio.create_task(emit_trace_event(redis_client, trace_event))
@@ -582,18 +594,12 @@ def _build_streaming_response(
             yield "data: [DONE]\n\n"
             completed_cleanly = True
 
-            background_tasks.add_task(breaker.record_success, ctx.provider, was_probe=is_probe)
-            background_tasks.add_task(
-                _record_latency_background, ctx.provider, provider_ttft_ms, redis_client
-            )
-            if ctx.team is not None:
+            if ctx.provider != "mock" or is_probe:
+                background_tasks.add_task(breaker.record_success, ctx.provider, was_probe=is_probe)
                 background_tasks.add_task(
-                    charge_usage,
-                    redis_client,
-                    ctx.team.id,
-                    tokens_total=ctx.tokens_total or 0,
-                    cost_inr_amount=ctx.cost_inr,
+                    _record_latency_background, ctx.provider, provider_ttft_ms, redis_client
                 )
+            if ctx.team is not None:
                 if last_finish_reason == "stop" and not tool_names:
                     assembled = {
                         "id": stable_id,
@@ -624,6 +630,7 @@ def _build_streaming_response(
                 completed_cleanly=completed_cleanly,
                 content_text="".join(text_chunks),
                 tool_names=tool_names,
+                charge_usage_in_pipeline=completed_cleanly and not (not saw_usage and output_chars > 0 and ctx.status >= 400),
             )
 
     headers = {

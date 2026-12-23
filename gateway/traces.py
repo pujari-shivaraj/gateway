@@ -6,6 +6,7 @@ import json
 import logging
 import time
 from typing import Any
+from uuid import UUID
 
 from shared.models import Team
 from shared.pii import redact
@@ -223,3 +224,67 @@ async def emit_trace_event(redis_client, event: dict[str, Any]) -> bool:
             type(exc).__name__,
         )
         return False
+
+
+async def emit_usage_and_trace_event(
+    redis_client,
+    event: dict[str, Any],
+    *,
+    team_id: UUID | str | None,
+    tokens_total: int,
+    cost_inr_amount: float,
+) -> bool:
+    """Batch monthly usage INCRs and trace XADD in one Redis pipeline off the hot path."""
+    global traces_dropped
+    if redis_client is None:
+        traces_dropped += 1
+        logger.warning(
+            "Trace dropped (Redis unavailable, traces_dropped=%d, request_id=%s)",
+            traces_dropped,
+            event.get("request_id"),
+        )
+        return False
+
+    payload_json = json.dumps(event, separators=(",", ":"))
+    pipe = redis_client.pipeline(transaction=False) if hasattr(redis_client, "pipeline") else None
+    if pipe is not None and hasattr(pipe, "xadd"):
+        try:
+            async with pipe:
+                if team_id is not None and (tokens_total > 0 or cost_inr_amount > 0):
+                    yyyymm = datetime.fromtimestamp(time.time(), tz=timezone.utc).strftime("%Y%m")
+                    if tokens_total > 0:
+                        t_key = f"tokens:{team_id}:{yyyymm}"
+                        pipe.incrby(t_key, int(tokens_total))
+                        pipe.expire(t_key, 60 * 60 * 24 * 45)
+                    if cost_inr_amount > 0:
+                        s_key = f"spend_inr:{team_id}:{yyyymm}"
+                        pipe.incrbyfloat(s_key, float(cost_inr_amount))
+                        pipe.expire(s_key, 60 * 60 * 24 * 45)
+                pipe.xadd(
+                    TRACE_STREAM_KEY,
+                    {"payload": payload_json},
+                    maxlen=TRACE_STREAM_MAXLEN,
+                    approximate=True,
+                )
+                await pipe.execute()
+            return True
+        except Exception as exc:
+            traces_dropped += 1
+            logger.warning(
+                "Trace/usage pipeline dropped (traces_dropped=%d, request_id=%s): %s",
+                traces_dropped,
+                event.get("request_id"),
+                type(exc).__name__,
+            )
+            return False
+
+    from gateway.limits import charge_usage
+
+    if team_id is not None and (tokens_total > 0 or cost_inr_amount > 0):
+        await charge_usage(
+            redis_client,
+            team_id,
+            tokens_total=tokens_total,
+            cost_inr_amount=cost_inr_amount,
+        )
+    return await emit_trace_event(redis_client, event)
