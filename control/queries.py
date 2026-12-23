@@ -938,3 +938,42 @@ async def fetch_eval_run_detail(pool, run_id: UUID) -> dict[str, Any] | None:
         "cases": cases_out,
         "results": serialized_results,
     }
+
+
+SESSION_TRACES_SQL = """
+SELECT
+    request_id,
+    ts,
+    session_id,
+    provider,
+    model_requested,
+    model_used,
+    status_code,
+    tokens_in,
+    tokens_out,
+    cost_inr,
+    latency_ms,
+    cache_hit,
+    fallbacks,
+    prompt_name,
+    prompt_version
+FROM traces
+WHERE session_id = $1
+   OR (cardinality($2::text[]) > 0 AND request_id = ANY($2::text[]))
+ORDER BY ts ASC
+"""
+
+
+async def fetch_session_traces(
+    pool,
+    session_id: str,
+    request_ids: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Fetch traces for an agent conversation from Postgres (by session_id or recorded request_ids)."""
+    clean_sid = session_id.strip()
+    clean_rids = [rid for rid in (request_ids or []) if rid]
+    if not clean_sid and not clean_rids:
+        return []
+    rows = await fetch_with_retry(pool, SESSION_TRACES_SQL, clean_sid, clean_rids)
+    return [_serialize_trace_row(r) for r in rows]
+

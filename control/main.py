@@ -5,6 +5,8 @@ import html
 import json
 import logging
 from pathlib import Path
+import secrets
+import time
 from urllib.parse import parse_qs, quote_plus
 from uuid import UUID
 
@@ -12,9 +14,17 @@ from fastapi import FastAPI, Request, Response
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 import httpx
+from openai import APIError, APIStatusError
 from pydantic import BaseModel, Field, ValidationError
 from redis.exceptions import RedisError
 
+from control.agent.loop import (
+    AgentConfigurationError,
+    close_agent_clients,
+    get_session_snapshot,
+    reset_session,
+    run_agent_turn,
+)
 from control.auth import (
     ADMIN_COOKIE_NAME,
     compute_session_cookie,
@@ -33,6 +43,7 @@ from control.queries import (
     fetch_active_key_hashes_for_team,
     fetch_dashboard_data,
     fetch_eval_run_detail,
+    fetch_session_traces,
     fetch_trace_detail,
     list_eval_datasets_and_runs,
     list_prompts_with_versions,
@@ -72,6 +83,7 @@ async def _on_control_shutdown(app: FastAPI) -> None:
     eval_client = getattr(app.state, "eval_http_client", None)
     if eval_client is not None:
         await eval_client.aclose()
+    await close_agent_clients()
 
 
 class TeamCachePatchRequest(BaseModel):
@@ -862,3 +874,330 @@ async def api_get_eval_run(request: Request, run_id: str) -> Response:
             },
         )
     return JSONResponse(status_code=200, content=run_detail)
+
+
+AGENT_BROWSER_COOKIE = "tomato_agent_browser"
+AGENT_SESSION_COOKIE = "tomato_agent_session"
+AGENT_RPM_LIMIT = 10
+
+_agent_rate_mem: dict[tuple[str, int], int] = {}
+
+
+def clear_agent_rate_limits() -> None:
+    """Reset in-memory fallback counters for /agent rate limiting (used in tests)."""
+    _agent_rate_mem.clear()
+
+
+def _resolve_browser_id(request: Request) -> tuple[str, str]:
+    """Return (rate_limit_key, cookie_value_to_set) identifying a browser cleanly."""
+    existing = (request.cookies.get(AGENT_BROWSER_COOKIE) or "").strip()
+    if existing:
+        return f"browser:{existing}", existing
+    new_cookie = secrets.token_hex(16)
+    forwarded = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
+    client_host = forwarded or (request.client.host if request.client else "unknown")
+    return f"ip:{client_host}", new_cookie
+
+
+def _set_agent_cookies(
+    response: Response,
+    request: Request,
+    *,
+    browser_cookie: str,
+    session_id: str,
+) -> None:
+    secure_flag = is_https_request(request)
+    response.set_cookie(
+        key=AGENT_BROWSER_COOKIE,
+        value=browser_cookie,
+        httponly=True,
+        samesite="lax",
+        secure=secure_flag,
+        path="/",
+        max_age=60 * 60 * 24 * 30,
+    )
+    response.set_cookie(
+        key=AGENT_SESSION_COOKIE,
+        value=session_id,
+        httponly=True,
+        samesite="lax",
+        secure=secure_flag,
+        path="/",
+        max_age=60 * 60 * 24 * 7,
+    )
+
+
+async def _get_agent_remaining_rpm(request: Request, rate_key: str) -> int:
+    epoch_min = int(time.time() // 60)
+    redis = getattr(request.app.state, "redis", None)
+    redis_key = f"agent_rl:{rate_key}:{epoch_min}"
+    count = 0
+    if redis is not None:
+        try:
+            raw = await redis.get(redis_key)
+            count = int(raw) if raw is not None else 0
+            return max(0, AGENT_RPM_LIMIT - count)
+        except (RedisError, OSError, TimeoutError, TypeError, ValueError):
+            pass
+    count = _agent_rate_mem.get((rate_key, epoch_min), 0)
+    return max(0, AGENT_RPM_LIMIT - count)
+
+
+async def _consume_agent_rate_limit(request: Request, rate_key: str) -> tuple[bool, int, int]:
+    """Enforce 10 messages/minute per browser via Redis pipeline (with in-memory fallback)."""
+    now = time.time()
+    epoch_min = int(now // 60)
+    retry_after = max(1, 60 - int(now % 60))
+    redis = getattr(request.app.state, "redis", None)
+    redis_key = f"agent_rl:{rate_key}:{epoch_min}"
+
+    if redis is not None:
+        try:
+            async with redis.pipeline(transaction=True) as pipe:
+                pipe.incr(redis_key)
+                pipe.expire(redis_key, 70)
+                results = await pipe.execute()
+            count = int(results[0])
+            allowed = count <= AGENT_RPM_LIMIT
+            return allowed, max(0, AGENT_RPM_LIMIT - count), retry_after
+        except (RedisError, OSError, TimeoutError) as exc:
+            logger.warning("Agent rate-limit Redis fallback (%s)", type(exc).__name__)
+
+    # Prune stale minute buckets cleanly in fallback dict
+    stale = [k for k in _agent_rate_mem if k[1] < epoch_min]
+    for k in stale:
+        _agent_rate_mem.pop(k, None)
+
+    mem_key = (rate_key, epoch_min)
+    count = _agent_rate_mem.get(mem_key, 0) + 1
+    _agent_rate_mem[mem_key] = count
+    allowed = count <= AGENT_RPM_LIMIT
+    return allowed, max(0, AGENT_RPM_LIMIT - count), retry_after
+
+
+def _sanitize_session_id(raw: str | None) -> str:
+    clean = (raw or "").strip()
+    if clean and len(clean) <= 64 and all(ch.isalnum() or ch in "-_" for ch in clean):
+        return clean
+    return f"agent-{secrets.token_hex(8)}"
+
+
+async def _fetch_session_traces_with_grace(
+    pool,
+    *,
+    session_id: str,
+    request_ids: list[str],
+) -> tuple[list[dict], bool]:
+    traces = await fetch_session_traces(pool, session_id, request_ids)
+    expected = len(request_ids)
+    if expected > len(traces):
+        # Gateway pushes trace events asynchronously after response; poll briefly once off the hot path.
+        await asyncio.sleep(0.25)
+        traces = await fetch_session_traces(pool, session_id, request_ids)
+    return traces, len(traces) < expected
+
+
+@app.get("/agent", response_class=HTMLResponse)
+async def agent_page(request: Request) -> Response:
+    """Public Tomato refund-resolution chat UI with server-side session traces panel."""
+    rate_key, browser_cookie = _resolve_browser_id(request)
+    session_id = _sanitize_session_id(request.cookies.get(AGENT_SESSION_COOKIE))
+    snapshot = get_session_snapshot(session_id)
+    pool = await _get_db_pool(request)
+    traces = await fetch_session_traces(pool, session_id, snapshot["request_ids"])
+    remaining = await _get_agent_remaining_rpm(request, rate_key)
+
+    resp = templates.TemplateResponse(
+        request=request,
+        name="agent.html",
+        context={
+            "session_id": session_id,
+            "messages": snapshot["display_messages"],
+            "traces": traces,
+            "pending_traces": len(traces) < len(snapshot["request_ids"]),
+            "rate_remaining": remaining,
+            "error_msg": None,
+        },
+    )
+    _set_agent_cookies(resp, request, browser_cookie=browser_cookie, session_id=session_id)
+    return resp
+
+
+@app.post("/agent/reset")
+async def agent_reset(request: Request) -> RedirectResponse:
+    """Reset the current browser's agent conversation and issue a fresh session ID."""
+    _, browser_cookie = _resolve_browser_id(request)
+    old_sid = (request.cookies.get(AGENT_SESSION_COOKIE) or "").strip()
+    if old_sid:
+        reset_session(old_sid)
+    new_sid = f"agent-{secrets.token_hex(8)}"
+    resp = RedirectResponse(url="/agent", status_code=303)
+    _set_agent_cookies(resp, request, browser_cookie=browser_cookie, session_id=new_sid)
+    return resp
+
+
+@app.get("/agent/traces", response_class=HTMLResponse)
+async def agent_traces_partial(request: Request, session_id: str = "") -> Response:
+    """Return the server-rendered traces side-panel partial for the current agent session."""
+    sid = _sanitize_session_id(session_id or request.cookies.get(AGENT_SESSION_COOKIE))
+    snapshot = get_session_snapshot(sid)
+    pool = await _get_db_pool(request)
+    traces = await fetch_session_traces(pool, sid, snapshot["request_ids"])
+    return templates.TemplateResponse(
+        request=request,
+        name="agent_traces_partial.html",
+        context={
+            "session_id": sid,
+            "traces": traces,
+            "pending_traces": len(traces) < len(snapshot["request_ids"]),
+        },
+    )
+
+
+@app.get("/agent/chat")
+async def agent_chat_get_redirect() -> RedirectResponse:
+    """Redirect browser GET /agent/chat reloads cleanly back to /agent."""
+    return RedirectResponse(url="/agent", status_code=303)
+
+
+@app.post("/agent/chat")
+async def agent_chat(request: Request) -> Response:
+    """Handle a customer message, run up to 6 tool rounds via gateway, and render chat + traces."""
+    rate_key, browser_cookie = _resolve_browser_id(request)
+    accepts_json = "application/json" in (request.headers.get("accept") or "").lower()
+    content_type = (request.headers.get("content-type") or "").lower()
+
+    raw_bytes = await request.body()
+    form_sid = ""
+    user_msg = ""
+    if "application/json" in content_type:
+        try:
+            body = json.loads(raw_bytes.decode("utf-8"))
+            if isinstance(body, dict):
+                user_msg = str(body.get("message") or "").strip()
+                form_sid = str(body.get("session_id") or "").strip()
+        except ValueError:
+            pass
+    else:
+        parsed = parse_qs(raw_bytes.decode("utf-8", errors="replace"), keep_blank_values=True)
+        user_msg = (parsed.get("message") or [""])[0].strip()
+        form_sid = (parsed.get("session_id") or [""])[0].strip()
+
+    session_id = _sanitize_session_id(request.cookies.get(AGENT_SESSION_COOKIE) or form_sid)
+    pool = await _get_db_pool(request)
+
+    allowed, remaining, retry_after = await _consume_agent_rate_limit(request, rate_key)
+    if not allowed:
+        snapshot = get_session_snapshot(session_id)
+        traces = await fetch_session_traces(pool, session_id, snapshot["request_ids"])
+        err_text = f"Rate limit exceeded: max {AGENT_RPM_LIMIT} messages per minute per browser. Try again in {retry_after}s."
+        if accepts_json:
+            resp = JSONResponse(
+                status_code=429,
+                headers={"Retry-After": str(retry_after)},
+                content={
+                    "error": {
+                        "message": err_text,
+                        "type": "rate_limit_error",
+                        "code": "agent_rate_limit_exceeded",
+                    }
+                },
+            )
+            _set_agent_cookies(resp, request, browser_cookie=browser_cookie, session_id=session_id)
+            return resp
+
+        resp = templates.TemplateResponse(
+            request=request,
+            name="agent.html",
+            context={
+                "session_id": session_id,
+                "messages": snapshot["display_messages"],
+                "traces": traces,
+                "pending_traces": False,
+                "rate_remaining": 0,
+                "error_msg": err_text,
+            },
+            status_code=429,
+            headers={"Retry-After": str(retry_after)},
+        )
+        _set_agent_cookies(resp, request, browser_cookie=browser_cookie, session_id=session_id)
+        return resp
+
+    if not user_msg:
+        snapshot = get_session_snapshot(session_id)
+        traces = await fetch_session_traces(pool, session_id, snapshot["request_ids"])
+        err_text = "Please enter a message before sending."
+        if accepts_json:
+            return JSONResponse(status_code=400, content={"error": {"message": err_text}})
+        resp = templates.TemplateResponse(
+            request=request,
+            name="agent.html",
+            context={
+                "session_id": session_id,
+                "messages": snapshot["display_messages"],
+                "traces": traces,
+                "pending_traces": False,
+                "rate_remaining": remaining,
+                "error_msg": err_text,
+            },
+            status_code=400,
+        )
+        _set_agent_cookies(resp, request, browser_cookie=browser_cookie, session_id=session_id)
+        return resp
+
+    error_msg: str | None = None
+    status_code = 200
+    reply_text = ""
+    turn_req_ids: list[str] = []
+
+    try:
+        turn = await run_agent_turn(pool, session_id=session_id, user_message=user_msg)
+        reply_text = turn.reply
+        turn_req_ids = turn.request_ids
+    except AgentConfigurationError as exc:
+        status_code = 503
+        error_msg = str(exc)
+    except (APIStatusError, APIError) as exc:
+        status_code = 502
+        error_msg = f"Gateway request failed: {exc}"
+    except Exception as exc:  # noqa: BLE001 - prevent unhandled 500 on public agent chat page
+        logger.exception("Agent chat turn failed: %s", type(exc).__name__)
+        status_code = 502
+        error_msg = f"Agent error ({type(exc).__name__})."
+
+    snapshot = get_session_snapshot(session_id)
+    traces, pending = await _fetch_session_traces_with_grace(
+        pool,
+        session_id=session_id,
+        request_ids=snapshot["request_ids"],
+    )
+
+    if accepts_json:
+        payload = {
+            "session_id": session_id,
+            "reply": reply_text,
+            "request_ids": turn_req_ids,
+            "all_request_ids": snapshot["request_ids"],
+            "traces": traces,
+            "error": error_msg,
+        }
+        resp = JSONResponse(status_code=status_code, content=payload)
+        _set_agent_cookies(resp, request, browser_cookie=browser_cookie, session_id=session_id)
+        return resp
+
+    resp = templates.TemplateResponse(
+        request=request,
+        name="agent.html",
+        context={
+            "session_id": session_id,
+            "messages": snapshot["display_messages"],
+            "traces": traces,
+            "pending_traces": pending,
+            "rate_remaining": remaining,
+            "error_msg": error_msg,
+        },
+        status_code=status_code,
+    )
+    _set_agent_cookies(resp, request, browser_cookie=browser_cookie, session_id=session_id)
+    return resp
+

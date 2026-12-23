@@ -969,7 +969,7 @@ async def test_eval_run_without_key_marks_failed_and_loop_claims_once(
     await seed_eval_dataset(pool)
     ds_id = pool.datasets[REFUND_DECISION_DATASET]["id"]
 
-    monkeypatch.delenv("EVAL_RUNNER_KEY", raising=False)
+    monkeypatch.setenv("EVAL_RUNNER_KEY", "")
     get_settings.cache_clear()
 
     row = await pool.fetchrow(

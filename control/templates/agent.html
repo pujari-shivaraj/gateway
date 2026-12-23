@@ -1,0 +1,270 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Tomato AI Platform — Refund Agent</title>
+  <script src="https://unpkg.com/htmx.org@2.0.4/dist/htmx.min.js"></script>
+  <style>
+    :root {
+      --bg: #f8fafc;
+      --surface: #ffffff;
+      --border: #e2e8f0;
+      --text: #0f172a;
+      --muted: #64748b;
+      --accent: #dc2626;
+      --ok-bg: #ecfdf5;
+      --ok-fg: #065f46;
+      --err-bg: #fef2f2;
+      --err-fg: #991b1b;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: system-ui, -apple-system, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+    }
+    header {
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+      padding: 0.9rem 1.5rem;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.75rem;
+    }
+    header h1 { margin: 0; font-size: 1.2rem; }
+    nav { display: flex; gap: 1rem; align-items: center; flex-wrap: wrap; }
+    nav a { color: #1d4ed8; font-weight: 600; text-decoration: none; font-size: 0.9rem; }
+    nav a.active-nav { color: var(--accent); }
+    .container {
+      max-width: 1360px;
+      margin: 0 auto;
+      padding: 1.25rem;
+      display: grid;
+      grid-template-columns: minmax(0, 1.35fr) minmax(320px, 1fr);
+      gap: 1.25rem;
+      align-items: start;
+    }
+    @media (max-width: 960px) {
+      .container { grid-template-columns: 1fr; }
+    }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 1rem 1.2rem;
+    }
+    h2 { font-size: 1.05rem; margin-top: 0; }
+    .chat-log {
+      display: flex;
+      flex-direction: column;
+      gap: 0.75rem;
+      min-height: 300px;
+      max-height: 520px;
+      overflow-y: auto;
+      padding: 0.75rem;
+      background: #f1f5f9;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      margin-bottom: 0.9rem;
+    }
+    .bubble {
+      max-width: 85%;
+      padding: 0.65rem 0.85rem;
+      border-radius: 10px;
+      white-space: pre-wrap;
+      word-break: break-word;
+      font-size: 0.92rem;
+    }
+    .bubble.user {
+      align-self: flex-end;
+      background: #0f172a;
+      color: #ffffff;
+    }
+    .bubble.assistant {
+      align-self: flex-start;
+      background: #ffffff;
+      border: 1px solid var(--border);
+      color: var(--text);
+    }
+    .role-tag {
+      display: block;
+      font-size: 0.7rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      opacity: 0.72;
+      margin-bottom: 0.2rem;
+    }
+    .chat-form {
+      display: flex;
+      gap: 0.6rem;
+      align-items: stretch;
+    }
+    .chat-form input[type="text"] {
+      flex: 1;
+      padding: 0.6rem 0.75rem;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      font-size: 0.95rem;
+    }
+    button.btn {
+      padding: 0.55rem 0.95rem;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      font-size: 0.9rem;
+      font-weight: 600;
+      cursor: pointer;
+      background: #ffffff;
+      color: var(--text);
+    }
+    button.btn.primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #ffffff;
+    }
+    button.btn.ghost { color: var(--muted); }
+    .chips {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.45rem;
+      margin-bottom: 0.8rem;
+    }
+    .chip {
+      padding: 0.25rem 0.6rem;
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      background: #f8fafc;
+      font-size: 0.78rem;
+      cursor: pointer;
+      color: #334155;
+    }
+    .chip:hover { background: #e2e8f0; }
+    .banner-err {
+      background: var(--err-bg);
+      color: var(--err-fg);
+      border: 1px solid #fecaca;
+      border-radius: 8px;
+      padding: 0.65rem 0.85rem;
+      margin-bottom: 0.85rem;
+      font-size: 0.88rem;
+    }
+    .trace-list { display: flex; flex-direction: column; gap: 0.7rem; }
+    .trace-card {
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 0.75rem;
+      background: #fafafa;
+    }
+    .trace-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 0.5rem;
+      margin-bottom: 0.45rem;
+      font-size: 0.84rem;
+    }
+    .trace-top a { color: #1d4ed8; text-decoration: none; font-weight: 600; }
+    .trace-top a:hover { text-decoration: underline; }
+    .trace-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 0.35rem 0.75rem;
+      font-size: 0.82rem;
+    }
+    .lbl { display: block; font-size: 0.68rem; text-transform: uppercase; color: var(--muted); font-weight: 700; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+    .small { font-size: 0.8rem; }
+    .muted { color: var(--muted); }
+    .pill, .tag {
+      display: inline-block;
+      padding: 0.12rem 0.48rem;
+      border-radius: 999px;
+      font-size: 0.72rem;
+      font-weight: 700;
+    }
+    .pill.ok { background: var(--ok-bg); color: var(--ok-fg); }
+    .pill.err { background: var(--err-bg); color: var(--err-fg); }
+    .tag.warn { background: #fef3c7; color: #92400e; }
+    .empty { color: var(--muted); font-size: 0.88rem; }
+  </style>
+</head>
+<body>
+  <header>
+    <div style="display:flex;align-items:center;gap:1.5rem;flex-wrap:wrap;">
+      <h1>Tomato AI Platform &mdash; Refund Resolution Agent</h1>
+      <nav>
+        <a href="/agent" class="active-nav">Refund Agent</a>
+        <a href="/dashboard">Observability</a>
+        <a href="/prompts">Prompt Registry</a>
+        <a href="/evals">Evals</a>
+      </nav>
+    </div>
+    <form method="post" action="/agent/reset">
+      <button class="btn ghost" type="submit">New Conversation</button>
+    </form>
+  </header>
+
+  <main class="container">
+    <section class="card" aria-label="Refund resolution chat">
+      <div style="display:flex;justify-content:space-between;align-items:baseline;flex-wrap:wrap;gap:0.5rem;margin-bottom:0.5rem;">
+        <h2 style="margin:0;">Customer Support Chat</h2>
+        <span class="small muted">{{ rate_remaining }} / 10 messages remaining this minute</span>
+      </div>
+
+      {% if error_msg %}
+      <div class="banner-err" role="alert">{{ error_msg }}</div>
+      {% endif %}
+
+      <div class="chat-log" id="chat-log">
+        {% if messages %}
+          {% for msg in messages %}
+          <div class="bubble {{ msg.role }}">
+            <span class="role-tag">{{ "Customer" if msg.role == "user" else "Tomato Agent" }}</span>
+            {{ msg.content }}
+          </div>
+          {% endfor %}
+        {% else %}
+          <div class="bubble assistant">
+            <span class="role-tag">Tomato Agent</span>
+            Hi! Share your Tomato order ID and what went wrong with your delivery, and I will check our refund policy right away.
+          </div>
+        {% endif %}
+      </div>
+
+      <div class="chips" aria-label="Sample prompts">
+        <button type="button" class="chip" onclick="fillPrompt('My order 1007 arrived 50 minutes late')">Order 1007 (50m late)</button>
+        <button type="button" class="chip" onclick="fillPrompt('Order 1014 arrived damaged and spilled')">Order 1014 (damaged)</button>
+        <button type="button" class="chip" onclick="fillPrompt('Please refund my damaged order 1023')">Order 1023 (₹2600 escalate)</button>
+        <button type="button" class="chip" onclick="fillPrompt('Can I get a refund on order 1001?')">Order 1001 (on time)</button>
+      </div>
+
+      <form class="chat-form" method="post" action="/agent/chat" onsubmit="onAgentSubmit()">
+        <input type="hidden" name="session_id" value="{{ session_id }}" />
+        <input id="agent-input" type="text" name="message" placeholder="Ask about your Tomato order (e.g. My order 1007 arrived 50 minutes late)" required autocomplete="off" />
+        <button id="agent-send-btn" class="btn primary" type="submit">Send</button>
+      </form>
+    </section>
+
+    <aside class="card" aria-label="LLM gateway traces">
+      {% include "agent_traces_partial.html" %}
+    </aside>
+  </main>
+
+  <script>
+    function fillPrompt(text) {
+      var el = document.getElementById("agent-input");
+      if (el) { el.value = text; el.focus(); }
+    }
+    function onAgentSubmit() {
+      var btn = document.getElementById("agent-send-btn");
+      if (btn) { btn.textContent = "Thinking..."; btn.disabled = true; }
+    }
+    var log = document.getElementById("chat-log");
+    if (log) { log.scrollTop = log.scrollHeight; }
+  </script>
+</body>
+</html>

@@ -1,6 +1,7 @@
 """Idempotent database seed script for Tomato prompt registry and eval datasets (off the hot path)."""
 
 import asyncio
+from datetime import datetime, timedelta, timezone
 import json
 import logging
 from pathlib import Path
@@ -357,6 +358,78 @@ async def seed_eval_dataset(pool) -> dict[str, int]:
     return {REFUND_DECISION_DATASET: len(REFUND_DECISION_CASES)}
 
 
+_BASE_ORDER_TIME = datetime(2026, 12, 20, 12, 30, tzinfo=timezone.utc)
+
+# 30 realistic mock orders covering on-time, >30m late (incl. 1007 @ 50m late),
+# damaged, already-refunded, high-value (> INR 2000 refund escalation), and cancelled.
+# Tuple format: (order_id, customer, restaurant, items, amount_inr, status, delay_min, refunded, refund_inr)
+MOCK_ORDER_SPECS: list[tuple[int, str, str, list[dict[str, object]], float, str, int | None, bool, float]] = [
+    (1001, "Aarav Mehta", "Biryani Blues", [{"name": "Chicken Dum Biryani", "qty": 1}], 420.0, "delivered", 0, False, 0.0),
+    (1002, "Diya Nair", "Spice Route Kitchen", [{"name": "Masala Dosa", "qty": 2}], 280.0, "delivered", 5, False, 0.0),
+    (1003, "Rohan Kulkarni", "Truffles Express", [{"name": "Tandoori Paneer Burger", "qty": 1}], 390.0, "delivered", 10, False, 0.0),
+    (1004, "Ananya Iyer", "Dakshin Coastal", [{"name": "Ghee Roast Meal", "qty": 1}], 510.0, "delivered", 18, False, 0.0),
+    (1005, "Kabir Sharma", "Wok Express", [{"name": "Hakka Noodles", "qty": 2}], 460.0, "late", 25, False, 0.0),
+    (1006, "Meera Joshi", "Bombay Rolls", [{"name": "Paneer Tikka Roll", "qty": 2}], 340.0, "late", 30, False, 0.0),
+    (1007, "Vikram Rao", "Nizam Heritage", [{"name": "Hyderabadi Thali", "qty": 2}], 640.0, "late", 50, False, 0.0),
+    (1008, "Sneha Kapoor", "Pizza Oven Co", [{"name": "Margherita Large", "qty": 1}], 580.0, "late", 42, False, 0.0),
+    (1009, "Arjun Verma", "Punjabi Tadka", [{"name": "Dal Makhani Combo", "qty": 2}], 720.0, "late", 65, False, 0.0),
+    (1010, "Priya Deshmukh", "Momo Junction", [{"name": "Steamed Chicken Momos", "qty": 3}], 480.0, "late", 45, False, 0.0),
+    (1011, "Siddharth Gupta", "Curry House", [{"name": "Butter Chicken Bowl", "qty": 2}], 840.0, "late", 55, False, 0.0),
+    (1012, "Nisha Reddy", "Idli Factory", [{"name": "Podi Idli Platter", "qty": 2}], 300.0, "late", 70, False, 0.0),
+    (1013, "Karan Malhotra", "Bento Box", [{"name": "Teriyaki Chicken Box", "qty": 1}], 760.0, "late", 85, False, 0.0),
+    (1014, "Pooja Menon", "Saffron Pot", [{"name": "Paneer Butter Masala", "qty": 2}], 540.0, "damaged", 8, False, 0.0),
+    (1015, "Rahul Chatterjee", "Kebab Corner", [{"name": "Galouti Kebab Platter", "qty": 1}], 890.0, "damaged", 12, False, 0.0),
+    (1016, "Tanvi Bansal", "Sweet Cravings", [{"name": "Belgian Chocolate Cake", "qty": 1}], 1250.0, "damaged", 0, False, 0.0),
+    (1017, "Nikhil Jain", "Bowl & Spoon", [{"name": "Thai Green Curry", "qty": 2}], 960.0, "damaged", 15, False, 0.0),
+    (1018, "Shreya Das", "Tandoor Tales", [{"name": "Mutton Rogan Josh", "qty": 1}], 1400.0, "damaged", 5, False, 0.0),
+    (1019, "Aditya Krishnan", "Chaayos Corner", [{"name": "Bun Maska Chai Combo", "qty": 2}], 320.0, "late", 55, True, 160.0),
+    (1020, "Kavya Subramanian", "Pasta Pronto", [{"name": "Penne Alfredo", "qty": 1}], 490.0, "damaged", 10, True, 490.0),
+    (1021, "Devansh Patel", "Gujarati Rasoi", [{"name": "Deluxe Thali", "qty": 1}], 440.0, "delivered", 0, True, 440.0),
+    (1022, "Riya Sengupta", "Rolls Mania", [{"name": "Egg Chicken Roll", "qty": 2}], 380.0, "cancelled", None, True, 380.0),
+    (1023, "Varun Khanna", "Royal Feast", [{"name": "Executive Biryani Party Pack", "qty": 1}], 2600.0, "damaged", 20, False, 0.0),
+    (1024, "Ishita Saxena", "Artisan Bakery", [{"name": "3-Tier Celebration Cake", "qty": 1}], 3200.0, "damaged", 0, False, 0.0),
+    (1025, "Pranav Mishra", "Saravana Express", [{"name": "South Indian Tiffin", "qty": 2}], 350.0, "delivered", 4, False, 0.0),
+    (1026, "Aditi Kulkarni", "Burger Baron", [{"name": "Crispy Peri Burger", "qty": 2}], 520.0, "delivered", 0, False, 0.0),
+    (1027, "Manish Tiwari", "Dilli Darbar", [{"name": "Chole Bhature Feast", "qty": 3}], 660.0, "late", 38, False, 0.0),
+    (1028, "Zoya Siddiqui", "Grand Caterers", [{"name": "Corporate Dinner Box", "qty": 4}], 4800.0, "late", 62, False, 0.0),
+    (1029, "Gaurav Arora", "Fresh Salad Co", [{"name": "Mediterranean Quinoa Bowl", "qty": 1}], 390.0, "cancelled", None, False, 0.0),
+    (1030, "Nandini Bose", "Calcutta Kitchen", [{"name": "Kosha Mangsho Combo", "qty": 1}], 710.0, "cancelled", None, False, 0.0),
+]
+
+
+async def seed_orders(pool) -> int:
+    """Idempotently seed 30 mock orders covering every refund policy case."""
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            for idx, spec in enumerate(MOCK_ORDER_SPECS):
+                order_id, customer, restaurant, items, amount_inr, status, delay_min, refunded, refund_inr = spec
+                promised_at = _BASE_ORDER_TIME + timedelta(hours=idx)
+                delivered_at = None if delay_min is None else promised_at + timedelta(minutes=delay_min)
+                await conn.execute(
+                    """
+                    INSERT INTO orders (
+                        order_id, customer_name, restaurant, items, amount_inr,
+                        status, promised_at, delivered_at, refunded, refund_inr
+                    )
+                    VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7, $8, $9, $10)
+                    ON CONFLICT (order_id) DO NOTHING
+                    """,
+                    order_id,
+                    customer,
+                    restaurant,
+                    json.dumps(items),
+                    amount_inr,
+                    status,
+                    promised_at,
+                    delivered_at,
+                    refunded,
+                    refund_inr,
+                )
+
+    logger.info("Seeded %d mock orders", len(MOCK_ORDER_SPECS))
+    return len(MOCK_ORDER_SPECS)
+
+
 async def _async_main() -> None:
     """Connect Postgres, apply pending migrations, and run idempotent seeders."""
     settings = get_settings()
@@ -365,6 +438,7 @@ async def _async_main() -> None:
         await run_migrations(pool)
         await seed_prompts(pool)
         await seed_eval_dataset(pool)
+        await seed_orders(pool)
     finally:
         await close_db_pool(pool)
 

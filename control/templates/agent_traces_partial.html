@@ -1,0 +1,51 @@
+<div id="agent-traces-panel"
+     {% if pending_traces %}
+     hx-get="/agent/traces?session_id={{ session_id | urlencode }}"
+     hx-trigger="every 1500ms"
+     hx-swap="outerHTML"
+     {% endif %}>
+  <div style="display:flex;justify-content:space-between;align-items:center;gap:0.5rem;margin-bottom:0.65rem;">
+    <h2 style="margin:0;">Conversation Traces ({{ traces | length }})</h2>
+    {% if pending_traces %}
+    <span class="tag warn">Syncing&hellip;</span>
+    {% endif %}
+  </div>
+  <div class="small muted mono" style="margin-bottom:0.75rem;">
+    Session: {{ session_id }}
+  </div>
+
+  {% if traces %}
+  <div class="trace-list">
+    {% for t in traces %}
+    <article class="trace-card">
+      <div class="trace-top">
+        <a class="mono" href="/traces/{{ t.request_id | urlencode }}" target="_blank" rel="noopener">{{ t.request_id }}</a>
+        <span class="pill {{ 'ok' if (t.status_code or 0) < 400 else 'err' }}">{{ t.status_code }}</span>
+      </div>
+      <div class="trace-grid">
+        <div><span class="lbl">Provider</span><span class="mono">{{ t.provider or "-" }}</span></div>
+        <div><span class="lbl">Model</span><span class="mono">{{ t.model_used or t.model_requested or "-" }}</span></div>
+        <div><span class="lbl">Tokens</span><span class="mono">{{ t.tokens_in or 0 }} in / {{ t.tokens_out or 0 }} out</span></div>
+        <div><span class="lbl">Cost (INR)</span><span class="mono">₹{{ "%.6f"|format(t.cost_inr or 0) }}</span></div>
+        <div><span class="lbl">Latency</span><span class="mono">{{ "%.1f"|format(t.latency_ms or 0) }} ms</span></div>
+        <div>
+          <span class="lbl">Cache</span>
+          <span class="mono">
+            {% if t.cache_hit is true %}hit{% elif t.cache_hit is false %}miss{% else %}off{% endif %}
+          </span>
+        </div>
+        <div><span class="lbl">Fallbacks</span><span class="mono">{{ t.fallbacks or 0 }}</span></div>
+        <div>
+          <span class="lbl">Prompt</span>
+          <span class="mono">{{ t.prompt_name or "-" }}{% if t.prompt_version %} v{{ t.prompt_version }}{% endif %}</span>
+        </div>
+      </div>
+    </article>
+    {% endfor %}
+  </div>
+  {% else %}
+  <p class="empty">
+    Send a message on the left to invoke the Tomato gateway and see live Postgres traces for this conversation.
+  </p>
+  {% endif %}
+</div>
