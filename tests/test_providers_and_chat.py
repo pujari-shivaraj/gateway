@@ -112,6 +112,33 @@ class StubPipeline:
         self._ops.append(lambda: {})
         return self
 
+    def incr(self, key: str):
+        def _op():
+            val = int(self._redis.store.get(key, 0)) + 1
+            self._redis.store[key] = str(val)
+            return val
+
+        self._ops.append(_op)
+        return self
+
+    def incrby(self, key: str, amount: int):
+        def _op():
+            val = int(self._redis.store.get(key, 0)) + amount
+            self._redis.store[key] = str(val)
+            return val
+
+        self._ops.append(_op)
+        return self
+
+    def incrbyfloat(self, key: str, amount: float):
+        def _op():
+            val = float(self._redis.store.get(key, 0.0)) + amount
+            self._redis.store[key] = str(val)
+            return val
+
+        self._ops.append(_op)
+        return self
+
     async def execute(self) -> list:
         return [op() for op in self._ops]
 
@@ -129,6 +156,9 @@ class StubRedis:
 
     async def get(self, key: str) -> str | None:
         return self.store.get(key)
+
+    async def mget(self, *keys: str) -> list[str | None]:
+        return [self.store.get(k) for k in keys]
 
     async def set(self, key: str, value: str, ex: int | None = None, nx: bool = False) -> bool:
         self.store[key] = value

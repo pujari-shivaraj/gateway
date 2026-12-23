@@ -1,5 +1,7 @@
 """Editable model pricing (USD per 1M tokens) and quality ranks; used for routing and cost accounting."""
 
+from shared.config import get_settings
+
 MODEL_PRICING: dict[str, dict[str, float | int]] = {
     # Groq models
     "openai/gpt-oss-120b": {"usd_in_per_1m": 0.15, "usd_out_per_1m": 0.60, "quality_rank": 2},
@@ -44,16 +46,27 @@ def usd_to_inr(usd: float, usd_inr_rate: float) -> float:
     return usd * usd_inr_rate
 
 
+def cost_inr(
+    model_id: str,
+    tokens_in: int,
+    tokens_out: int,
+    usd_inr_rate: float | None = None,
+) -> float:
+    """Compute request cost in INR rounded to 6 decimals using list pricing."""
+    rate = usd_inr_rate if usd_inr_rate is not None else get_settings().USD_INR_RATE
+    pricing = get_model_pricing(model_id)
+    usd_cost = (
+        (tokens_in / 1_000_000) * float(pricing["usd_in_per_1m"])
+        + (tokens_out / 1_000_000) * float(pricing["usd_out_per_1m"])
+    )
+    return round(usd_to_inr(usd_cost, rate), 6)
+
+
 def compute_cost_inr(
     model_id: str,
     tokens_in: int,
     tokens_out: int,
     usd_inr_rate: float,
 ) -> float:
-    """Compute request cost in INR from token counts and list pricing."""
-    pricing = get_model_pricing(model_id)
-    usd_cost = (
-        (tokens_in / 1_000_000) * float(pricing["usd_in_per_1m"])
-        + (tokens_out / 1_000_000) * float(pricing["usd_out_per_1m"])
-    )
-    return usd_to_inr(usd_cost, usd_inr_rate)
+    """Backward-compatible wrapper returning cost_inr rounded to 6 decimals."""
+    return cost_inr(model_id, tokens_in, tokens_out, usd_inr_rate)

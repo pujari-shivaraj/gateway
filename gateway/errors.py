@@ -13,12 +13,14 @@ class GatewayError(Exception):
         message: str,
         error_type: str,
         code: str,
+        headers: dict[str, str] | None = None,
     ) -> None:
         super().__init__(message)
         self.status_code = status_code
         self.message = message
         self.error_type = error_type
         self.code = code
+        self.headers = headers
 
 
 def register_error_handlers(app: FastAPI) -> None:
@@ -28,6 +30,7 @@ def register_error_handlers(app: FastAPI) -> None:
     async def handle_gateway_error(_request: Request, exc: GatewayError) -> JSONResponse:
         return JSONResponse(
             status_code=exc.status_code,
+            headers=exc.headers,
             content={
                 "error": {
                     "message": exc.message,

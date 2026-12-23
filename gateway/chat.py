@@ -1,4 +1,4 @@
-"""POST /v1/chat/completions handler (on the gateway hot path): validates, routes, falls back, relays SSE."""
+"""POST /v1/chat/completions handler (on the gateway hot path): auth, limits, routing, SSE, charging."""
 
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
@@ -14,6 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from gateway.auth import require_team
 from gateway.errors import GatewayError
+from gateway.limits import charge_usage, check_limits
 from gateway.providers.base import Provider, ProviderError
 from gateway.providers.mock import MockProvider
 from gateway.providers.openai_compat import OpenAICompatProvider, create_shared_http_client
@@ -22,7 +23,7 @@ from gateway.router import candidates, configured_provider_keys, record_provider
 from shared.breaker import CircuitBreaker
 from shared.config import RESILIENCE_CONFIG, Settings, get_settings
 from shared.models import Team
-from shared.pricing import compute_cost_inr
+from shared.pricing import cost_inr
 
 router = APIRouter(tags=["chat"])
 
@@ -53,12 +54,14 @@ class RequestContext:
     provider_ms: float | None = None
     tokens_in: int = 0
     tokens_out: int = 0
+    tokens_total: int | None = None
     usage_estimated: bool = False
     cost_inr: float = 0.0
     cache_hit: bool = False
     fallbacks: int = 0
     status: int = 200
     error: str | None = None
+    rate_limit_headers: dict[str, str] = field(default_factory=dict)
 
 
 def _get_http_client(request: Request) -> httpx.AsyncClient:
@@ -104,6 +107,22 @@ def _estimate_prompt_tokens(messages: list[dict[str, Any]]) -> int:
     return max(1, chars // 4)
 
 
+def _extract_provider_usage(usage: Any) -> tuple[int, int, int] | None:
+    """Return (tokens_in, tokens_out, tokens_total) from provider usage dict, or None."""
+    if not isinstance(usage, dict):
+        return None
+    if usage.get("prompt_tokens") is None or usage.get("completion_tokens") is None:
+        return None
+    tokens_in = int(usage["prompt_tokens"])
+    tokens_out = int(usage["completion_tokens"])
+    tokens_total = (
+        int(usage["total_tokens"])
+        if usage.get("total_tokens") is not None
+        else tokens_in + tokens_out
+    )
+    return tokens_in, tokens_out, tokens_total
+
+
 def _count_completion_chars(response: dict[str, Any]) -> int:
     """Count generated characters in a non-streaming response."""
     total = 0
@@ -136,14 +155,18 @@ def _count_chunk_chars(chunk: dict[str, Any]) -> int:
     return total
 
 
-def _tomato_headers(ctx: RequestContext) -> dict[str, str]:
-    """Return Tomato response metadata headers."""
-    return {
+def _tomato_headers(ctx: RequestContext, *, include_cost: bool = False) -> dict[str, str]:
+    """Return Tomato response metadata headers plus rate-limit headers."""
+    headers = {
+        **ctx.rate_limit_headers,
         "X-Tomato-Request-Id": ctx.request_id,
         "X-Tomato-Provider": ctx.provider,
         "X-Tomato-Model": ctx.model_used,
         "X-Tomato-Fallbacks": str(ctx.fallbacks),
     }
+    if include_cost:
+        headers["X-Tomato-Cost-INR"] = f"{ctx.cost_inr:.6f}"
+    return headers
 
 
 def _format_sse_chunk(
@@ -187,38 +210,41 @@ async def _build_non_streaming_response(
     redis_client,
     background_tasks: BackgroundTasks,
 ) -> JSONResponse:
-    """Normalize non-streaming response model/usage, compute cost, and schedule background stats."""
+    """Normalize non-streaming response model/usage, compute cost, and schedule background tasks."""
     ctx.provider_ms = provider_ms
     result["model"] = body.model
 
-    usage = result.get("usage")
-    if (
-        isinstance(usage, dict)
-        and usage.get("prompt_tokens") is not None
-        and usage.get("completion_tokens") is not None
-    ):
-        ctx.tokens_in = int(usage["prompt_tokens"])
-        ctx.tokens_out = int(usage["completion_tokens"])
+    extracted = _extract_provider_usage(result.get("usage"))
+    if extracted is not None:
+        ctx.tokens_in, ctx.tokens_out, ctx.tokens_total = extracted
         ctx.usage_estimated = False
     else:
         ctx.tokens_in = _estimate_prompt_tokens(body.messages)
         ctx.tokens_out = _estimate_tokens(_count_completion_chars(result))
+        ctx.tokens_total = ctx.tokens_in + ctx.tokens_out
         ctx.usage_estimated = True
         result["usage"] = {
             "prompt_tokens": ctx.tokens_in,
             "completion_tokens": ctx.tokens_out,
-            "total_tokens": ctx.tokens_in + ctx.tokens_out,
+            "total_tokens": ctx.tokens_total,
         }
 
-    ctx.cost_inr = compute_cost_inr(ctx.model_used, ctx.tokens_in, ctx.tokens_out, settings.USD_INR_RATE)
+    ctx.cost_inr = cost_inr(ctx.model_used, ctx.tokens_in, ctx.tokens_out, settings.USD_INR_RATE)
     ctx.total_ms = (time.monotonic() - ctx.started_at) * 1000.0
     background_tasks.add_task(
         _record_latency_background, ctx.provider, provider_ms, redis_client
     )
+    background_tasks.add_task(
+        charge_usage,
+        redis_client,
+        ctx.team.id,
+        tokens_total=ctx.tokens_total or 0,
+        cost_inr_amount=ctx.cost_inr,
+    )
     return JSONResponse(
         status_code=200,
         content=result,
-        headers=_tomato_headers(ctx),
+        headers=_tomato_headers(ctx, include_cost=True),
         background=background_tasks,
     )
 
@@ -236,7 +262,7 @@ def _build_streaming_response(
     redis_client,
     background_tasks: BackgroundTasks,
 ) -> StreamingResponse:
-    """Stream SSE chunks from an opened upstream iterator; mid-stream errors emit SSE error + [DONE]."""
+    """Stream SSE chunks from an opened upstream iterator; charge usage after [DONE]."""
     client_wants_usage = bool((body.stream_options or {}).get("include_usage", False))
     stable_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
     stream_started = time.monotonic()
@@ -250,14 +276,9 @@ def _build_streaming_response(
 
         def process_chunk(chunk: dict[str, Any]) -> str | None:
             nonlocal saw_usage, output_chars
-            usage = chunk.get("usage")
-            if (
-                isinstance(usage, dict)
-                and usage.get("prompt_tokens") is not None
-                and usage.get("completion_tokens") is not None
-            ):
-                ctx.tokens_in = int(usage["prompt_tokens"])
-                ctx.tokens_out = int(usage["completion_tokens"])
+            extracted = _extract_provider_usage(chunk.get("usage"))
+            if extracted is not None:
+                ctx.tokens_in, ctx.tokens_out, ctx.tokens_total = extracted
                 saw_usage = True
             output_chars += _count_chunk_chars(chunk)
             return _format_sse_chunk(chunk, stable_id, body.model, client_wants_usage)
@@ -276,6 +297,21 @@ def _build_streaming_response(
             ctx.status = exc.status
             ctx.error = exc.message
             background_tasks.add_task(breaker.record_failure, ctx.provider, was_probe=is_probe)
+            if not saw_usage and output_chars > 0:
+                ctx.tokens_in = _estimate_prompt_tokens(body.messages)
+                ctx.tokens_out = _estimate_tokens(output_chars)
+                ctx.tokens_total = ctx.tokens_in + ctx.tokens_out
+                ctx.usage_estimated = True
+                ctx.cost_inr = cost_inr(
+                    ctx.model_used, ctx.tokens_in, ctx.tokens_out, settings.USD_INR_RATE
+                )
+                background_tasks.add_task(
+                    charge_usage,
+                    redis_client,
+                    ctx.team.id,
+                    tokens_total=ctx.tokens_total or 0,
+                    cost_inr_amount=ctx.cost_inr,
+                )
             err_payload = {
                 "error": {
                     "message": exc.message,
@@ -291,6 +327,7 @@ def _build_streaming_response(
         if not saw_usage:
             ctx.tokens_in = _estimate_prompt_tokens(body.messages)
             ctx.tokens_out = _estimate_tokens(output_chars)
+            ctx.tokens_total = ctx.tokens_in + ctx.tokens_out
             ctx.usage_estimated = True
             if client_wants_usage:
                 synthetic_usage = {
@@ -302,12 +339,12 @@ def _build_streaming_response(
                     "usage": {
                         "prompt_tokens": ctx.tokens_in,
                         "completion_tokens": ctx.tokens_out,
-                        "total_tokens": ctx.tokens_in + ctx.tokens_out,
+                        "total_tokens": ctx.tokens_total,
                     },
                 }
                 yield f"data: {json.dumps(synthetic_usage)}\n\n"
 
-        ctx.cost_inr = compute_cost_inr(
+        ctx.cost_inr = cost_inr(
             ctx.model_used, ctx.tokens_in, ctx.tokens_out, settings.USD_INR_RATE
         )
         ctx.total_ms = (time.monotonic() - ctx.started_at) * 1000.0
@@ -317,9 +354,16 @@ def _build_streaming_response(
         background_tasks.add_task(
             _record_latency_background, ctx.provider, provider_ttft_ms, redis_client
         )
+        background_tasks.add_task(
+            charge_usage,
+            redis_client,
+            ctx.team.id,
+            tokens_total=ctx.tokens_total or 0,
+            cost_inr_amount=ctx.cost_inr,
+        )
 
     headers = {
-        **_tomato_headers(ctx),
+        **_tomato_headers(ctx, include_cost=False),
         "Cache-Control": "no-cache",
         "X-Accel-Buffering": "no",
     }
@@ -337,7 +381,10 @@ async def chat_completions(
     background_tasks: BackgroundTasks,
     team: Team = Depends(require_team),
 ):
-    """OpenAI-compatible /v1/chat/completions with policy routing, retries, circuit breaker, and chaos."""
+    """OpenAI-compatible /v1/chat/completions with limits, routing, retries, breaker, and chaos."""
+    redis_client = getattr(request.app.state, "redis", None)
+    rate_limit_headers = await check_limits(redis_client, team)
+
     try:
         raw_payload = await request.json()
         body = ChatCompletionRequest.model_validate(raw_payload)
@@ -352,7 +399,6 @@ async def chat_completions(
     settings = getattr(request.app.state, "settings", None) or get_settings()
     http_client = _get_http_client(request)
     breaker = _get_breaker(request)
-    redis_client = getattr(request.app.state, "redis", None)
 
     candidate_list = candidates(team, body.model, settings)
     if not candidate_list:
@@ -372,6 +418,7 @@ async def chat_completions(
         request_id=f"req_{uuid.uuid4().hex[:16]}",
         team=team,
         model_requested=body.model,
+        rate_limit_headers=rate_limit_headers,
     )
     request.state.ctx = ctx
 

@@ -72,6 +72,18 @@ class InMemoryPipeline:
         self._ops.append(lambda: self._redis._hgetall_sync(key))
         return self
 
+    def incr(self, key: str):
+        self._ops.append(lambda: self._redis._incrby_sync(key, 1))
+        return self
+
+    def incrby(self, key: str, amount: int):
+        self._ops.append(lambda: self._redis._incrby_sync(key, amount))
+        return self
+
+    def incrbyfloat(self, key: str, amount: float):
+        self._ops.append(lambda: self._redis._incrbyfloat_sync(key, amount))
+        return self
+
     async def execute(self) -> list:
         return [op() for op in self._ops]
 
@@ -134,6 +146,22 @@ class InMemoryRedis:
     def _hgetall_sync(self, key: str) -> dict[str, str]:
         return dict(self.hashes.get(key, {}))
 
+    def _incrby_sync(self, key: str, amount: int) -> int:
+        self._evict_if_expired(key)
+        entry = self.kv.get(key)
+        exp = entry[1] if entry else None
+        val = (int(entry[0]) if entry else 0) + amount
+        self.kv[key] = (str(val), exp)
+        return val
+
+    def _incrbyfloat_sync(self, key: str, amount: float) -> float:
+        self._evict_if_expired(key)
+        entry = self.kv.get(key)
+        exp = entry[1] if entry else None
+        val = (float(entry[0]) if entry else 0.0) + amount
+        self.kv[key] = (str(val), exp)
+        return val
+
     def pipeline(self, transaction: bool = True) -> InMemoryPipeline:
         return InMemoryPipeline(self)
 
@@ -145,6 +173,14 @@ class InMemoryRedis:
         self._evict_if_expired(key)
         entry = self.kv.get(key)
         return entry[0] if entry is not None else None
+
+    async def mget(self, *keys: str) -> list[str | None]:
+        out: list[str | None] = []
+        for key in keys:
+            self._evict_if_expired(key)
+            entry = self.kv.get(key)
+            out.append(entry[0] if entry is not None else None)
+        return out
 
     async def set(self, key: str, value: str, ex: int | None = None, nx: bool = False) -> bool:
         return self._set_sync(key, value, ex=ex, nx=nx)

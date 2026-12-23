@@ -44,14 +44,15 @@ check_health() {
   echo "OK: ${service_name} (${url}) -> ${body}"
 }
 
-check_eval_team_and_completions() {
+create_eval_team() {
+  local json_body="$1"
   local team_url="${GATEWAY_URL}/api/eval/team"
   local team_response
   local team_code
   local team_body
   local api_key
 
-  if ! team_response=$(curl -sS --max-time 60 -X POST -H "Content-Type: application/json" -d '{}' -w $'\n%{http_code}' "$team_url"); then
+  if ! team_response=$(curl -sS --max-time 60 -X POST -H "Content-Type: application/json" -d "$json_body" -w $'\n%{http_code}' "$team_url"); then
     echo "FAIL: eval team hook (${team_url}) — curl request failed" >&2
     exit 1
   fi
@@ -70,8 +71,13 @@ check_eval_team_and_completions() {
     echo "FAIL: ${team_url} did not return api_key: ${team_body}" >&2
     exit 1
   fi
-  EVAL_API_KEY="$api_key"
-  echo "OK: ${team_url} created eval team key"
+
+  printf '%s' "$api_key"
+}
+
+check_eval_team_and_completions() {
+  EVAL_API_KEY="$(create_eval_team '{}')"
+  echo "OK: ${GATEWAY_URL}/api/eval/team created eval team key"
 
   local chat_url="${GATEWAY_URL}/v1/chat/completions"
   local chat_response
@@ -80,7 +86,7 @@ check_eval_team_and_completions() {
   local chat_compact
 
   if ! chat_response=$(curl -sS --max-time 60 -X POST \
-    -H "Authorization: Bearer ${api_key}" \
+    -H "Authorization: Bearer ${EVAL_API_KEY}" \
     -H "Content-Type: application/json" \
     -d '{"model":"auto","messages":[{"role":"user","content":"Reply with OK"}]}' \
     -w $'\n%{http_code}' "$chat_url"); then
@@ -185,9 +191,121 @@ check_chaos_fallbacks() {
   done
 }
 
+check_rpm_limit() {
+  # Avoid minute-boundary flake if fewer than 6 seconds remain in the current minute.
+  local sec
+  sec="$(date +%S)"
+  if [ "$((10#$sec))" -ge 54 ]; then
+    sleep 7
+  fi
+
+  local rpm_key
+  rpm_key="$(create_eval_team '{"rpm":2}')"
+  local chat_url="${GATEWAY_URL}/v1/chat/completions"
+
+  local hdr_file
+  hdr_file="$(mktemp)"
+  trap 'rm -f "$hdr_file"' RETURN
+
+  for attempt in 1 2 3; do
+    : > "$hdr_file"
+    local resp
+    local code
+    local body
+    if ! resp=$(curl -sS --max-time 60 -D "$hdr_file" -X POST \
+      -H "Authorization: Bearer ${rpm_key}" \
+      -H "Content-Type: application/json" \
+      -d '{"model":"auto","messages":[{"role":"user","content":"Reply with OK"}]}' \
+      -w $'\n%{http_code}' "$chat_url"); then
+      echo "FAIL: rpm=2 attempt ${attempt} — curl request failed" >&2
+      exit 1
+    fi
+    code="${resp##*$'\n'}"
+    code="${code//$'\r'/}"
+    body="${resp%$'\n'*}"
+
+    if [ "$attempt" -le 2 ]; then
+      if [ "$code" != "200" ]; then
+        echo "FAIL: rpm=2 attempt ${attempt} expected 200, got HTTP ${code}: ${body}" >&2
+        exit 1
+      fi
+    else
+      if [ "$code" != "429" ]; then
+        echo "FAIL: rpm=2 attempt 3 expected 429, got HTTP ${code}: ${body}" >&2
+        exit 1
+      fi
+      if ! printf '%s' "$body" | tr -d '[:space:]' | grep -q '"code":"rate_limit_exceeded"'; then
+        echo "FAIL: rpm=2 attempt 3 expected rate_limit_exceeded: ${body}" >&2
+        exit 1
+      fi
+      local retry_after
+      retry_after="$(grep -i '^retry-after:' "$hdr_file" | head -n 1 | cut -d':' -f2- | tr -d '[:space:]\r')"
+      if [ -z "$retry_after" ]; then
+        echo "FAIL: rpm=2 attempt 3 missing Retry-After header" >&2
+        exit 1
+      fi
+      echo "OK: rpm=2 enforced -> 3rd call returned HTTP 429 (Retry-After=${retry_after}s)"
+    fi
+  done
+}
+
+check_budget_limit() {
+  local budget_key
+  budget_key="$(create_eval_team '{"budget_inr":0.0001}')"
+  local chat_url="${GATEWAY_URL}/v1/chat/completions"
+
+  local r1
+  local c1
+  local b1
+  if ! r1=$(curl -sS --max-time 60 -X POST \
+    -H "Authorization: Bearer ${budget_key}" \
+    -H "Content-Type: application/json" \
+    -d '{"model":"auto","messages":[{"role":"user","content":"Write a fifteen word sentence about ripe red tomatoes."}]}' \
+    -w $'\n%{http_code}' "$chat_url"); then
+    echo "FAIL: budget_inr=0.0001 call 1 — curl request failed" >&2
+    exit 1
+  fi
+  c1="${r1##*$'\n'}"
+  c1="${c1//$'\r'/}"
+  b1="${r1%$'\n'*}"
+  if [ "$c1" != "200" ]; then
+    echo "FAIL: budget_inr=0.0001 call 1 expected 200, got HTTP ${c1}: ${b1}" >&2
+    exit 1
+  fi
+
+  # Let background usage charging finish in Redis before call 2.
+  sleep 1
+
+  local r2
+  local c2
+  local b2
+  if ! r2=$(curl -sS --max-time 60 -X POST \
+    -H "Authorization: Bearer ${budget_key}" \
+    -H "Content-Type: application/json" \
+    -d '{"model":"auto","messages":[{"role":"user","content":"Say hi"}]}' \
+    -w $'\n%{http_code}' "$chat_url"); then
+    echo "FAIL: budget_inr=0.0001 call 2 — curl request failed" >&2
+    exit 1
+  fi
+  c2="${r2##*$'\n'}"
+  c2="${c2//$'\r'/}"
+  b2="${r2%$'\n'*}"
+  if [ "$c2" != "429" ]; then
+    echo "FAIL: budget_inr=0.0001 call 2 expected 429, got HTTP ${c2}: ${b2}" >&2
+    exit 1
+  fi
+  if ! printf '%s' "$b2" | tr -d '[:space:]' | grep -q '"code":"budget_exceeded"'; then
+    echo "FAIL: budget_inr=0.0001 call 2 expected budget_exceeded: ${b2}" >&2
+    exit 1
+  fi
+  echo "OK: budget_inr=0.0001 enforced -> 2nd call returned HTTP 429 (budget_exceeded)"
+}
+
 check_health "gateway" "$GATEWAY_URL"
 check_health "control" "$CONTROL_URL"
 check_eval_team_and_completions
 check_chaos_fallbacks
+check_rpm_limit
+check_budget_limit
 
 echo "All smoke checks passed."

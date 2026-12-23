@@ -122,6 +122,52 @@ class FakeAuthStore:
         return None
 
 
+class FakeRedisPipeline:
+    def __init__(self, cache: "FakeRedisCache") -> None:
+        self._cache = cache
+        self._ops: list = []
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb):
+        return False
+
+    def incr(self, key: str):
+        def _op():
+            val = int(self._cache.data.get(key, 0)) + 1
+            self._cache.data[key] = str(val)
+            return val
+
+        self._ops.append(_op)
+        return self
+
+    def incrby(self, key: str, amount: int):
+        def _op():
+            val = int(self._cache.data.get(key, 0)) + amount
+            self._cache.data[key] = str(val)
+            return val
+
+        self._ops.append(_op)
+        return self
+
+    def incrbyfloat(self, key: str, amount: float):
+        def _op():
+            val = float(self._cache.data.get(key, 0.0)) + amount
+            self._cache.data[key] = str(val)
+            return val
+
+        self._ops.append(_op)
+        return self
+
+    def expire(self, key: str, seconds: int):
+        self._ops.append(lambda: True)
+        return self
+
+    async def execute(self) -> list:
+        return [op() for op in self._ops]
+
+
 class FakeRedisCache:
     """In-memory Redis stub tracking get/set calls."""
 
@@ -130,12 +176,18 @@ class FakeRedisCache:
         self.get_calls = 0
         self.set_calls: list[tuple[str, int | None]] = []
 
+    def pipeline(self, transaction: bool = True) -> FakeRedisPipeline:
+        return FakeRedisPipeline(self)
+
     async def ping(self) -> bool:
         return True
 
     async def get(self, key: str) -> str | None:
         self.get_calls += 1
         return self.data.get(key)
+
+    async def mget(self, *keys: str) -> list[str | None]:
+        return [self.data.get(k) for k in keys]
 
     async def set(self, key: str, value: str, ex: int | None = None) -> bool:
         self.set_calls.append((key, ex))
