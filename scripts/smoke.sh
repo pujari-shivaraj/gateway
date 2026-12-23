@@ -331,6 +331,96 @@ check_blocked_topic() {
   echo "OK: blocked_topics enforced -> HTTP 400 (content_policy_violation)"
 }
 
+resolve_admin_token() {
+  if [ -n "${ADMIN_TOKEN:-}" ]; then
+    printf '%s' "$ADMIN_TOKEN"
+    return 0
+  fi
+  if [ -f ".env" ]; then
+    local val
+    val="$(grep -E '^ADMIN_TOKEN=' .env | head -n 1 | cut -d'=' -f2- | tr -d '\r"' || true)"
+    if [ -n "$val" ]; then
+      printf '%s' "$val"
+      return 0
+    fi
+  fi
+  return 1
+}
+
+check_trace_redaction_pipeline() {
+  local admin_token
+  if ! admin_token="$(resolve_admin_token)"; then
+    echo "FAIL: ADMIN_TOKEN env var (or .env entry) is required for /api/traces/{id} smoke check" >&2
+    exit 1
+  fi
+
+  local chat_url="${GATEWAY_URL}/v1/chat/completions"
+  local hdr_file
+  hdr_file="$(mktemp)"
+  trap 'rm -f "$hdr_file"' RETURN
+
+  local resp
+  local code
+  local body
+  if ! resp=$(curl -sS --max-time 60 -D "$hdr_file" -X POST \
+    -H "Authorization: Bearer ${EVAL_API_KEY}" \
+    -H "Content-Type: application/json" \
+    -H "X-Tomato-Session: smoke-session-1" \
+    -d '{"model":"auto","messages":[{"role":"user","content":"My phone is 9876543210, reply OK."}]}' \
+    -w $'\n%{http_code}' "$chat_url"); then
+    echo "FAIL: trace PII prompt request — curl request failed" >&2
+    exit 1
+  fi
+  code="${resp##*$'\n'}"
+  code="${code//$'\r'/}"
+  body="${resp%$'\n'*}"
+  if [ "$code" != "200" ]; then
+    echo "FAIL: trace PII prompt expected 200, got HTTP ${code}: ${body}" >&2
+    exit 1
+  fi
+
+  local req_id
+  req_id="$(grep -i '^x-tomato-request-id:' "$hdr_file" | head -n 1 | cut -d':' -f2- | tr -d '[:space:]\r')"
+  if [ -z "$req_id" ]; then
+    echo "FAIL: missing X-Tomato-Request-Id response header" >&2
+    exit 1
+  fi
+
+  local trace_url="${CONTROL_URL}/api/traces/${req_id}"
+  local trace_body=""
+  local found=0
+  for _attempt in $(seq 1 15); do
+    local tr_resp
+    local tr_code
+    if tr_resp=$(curl -sS --max-time 15 -H "Authorization: Bearer ${admin_token}" -w $'\n%{http_code}' "$trace_url"); then
+      tr_code="${tr_resp##*$'\n'}"
+      tr_code="${tr_code//$'\r'/}"
+      trace_body="${tr_resp%$'\n'*}"
+      if [ "$tr_code" = "200" ]; then
+        found=1
+        break
+      fi
+    fi
+    sleep 1
+  done
+
+  if [ "$found" -ne 1 ]; then
+    echo "FAIL: trace ${req_id} not persisted to ${trace_url} within 15s (last body: ${trace_body})" >&2
+    exit 1
+  fi
+
+  if ! printf '%s' "$trace_body" | grep -q '\[PHONE\]'; then
+    echo "FAIL: ${trace_url} prompt_preview missing [PHONE]: ${trace_body}" >&2
+    exit 1
+  fi
+  if printf '%s' "$trace_body" | grep -q '9876543210'; then
+    echo "FAIL: ${trace_url} leaked raw phone digits 9876543210: ${trace_body}" >&2
+    exit 1
+  fi
+
+  echo "OK: async trace ${req_id} landed on control plane with prompt_preview containing [PHONE]"
+}
+
 check_health "gateway" "$GATEWAY_URL"
 check_health "control" "$CONTROL_URL"
 check_eval_team_and_completions
@@ -338,5 +428,6 @@ check_chaos_fallbacks
 check_rpm_limit
 check_budget_limit
 check_blocked_topic
+check_trace_redaction_pipeline
 
 echo "All smoke checks passed."

@@ -1,7 +1,12 @@
 """OpenAI-compatible error exception and FastAPI handler for the gateway (hot-path error formatting)."""
 
+import time
+
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
+from starlette.background import BackgroundTask
+
+from gateway.traces import build_trace_event, emit_trace_event, extract_response_preview
 
 
 class GatewayError(Exception):
@@ -24,13 +29,29 @@ class GatewayError(Exception):
 
 
 def register_error_handlers(app: FastAPI) -> None:
-    """Register OpenAI-shaped exception handlers on the gateway FastAPI app."""
+    """Register OpenAI-shaped exception handlers and async error trace emission."""
 
     @app.exception_handler(GatewayError)
-    async def handle_gateway_error(_request: Request, exc: GatewayError) -> JSONResponse:
+    async def handle_gateway_error(request: Request, exc: GatewayError) -> JSONResponse:
+        background: BackgroundTask | None = None
+        headers = dict(exc.headers) if exc.headers else {}
+
+        ctx = getattr(request.state, "ctx", None)
+        if ctx is not None and not getattr(ctx, "trace_emitted", False):
+            ctx.trace_emitted = True
+            ctx.status = exc.status_code
+            ctx.error_code = exc.code
+            ctx.error = exc.message
+            ctx.total_ms = (time.monotonic() - ctx.started_at) * 1000.0
+            if not ctx.response_preview:
+                ctx.response_preview = extract_response_preview(error_message=exc.message)
+            headers.setdefault("X-Tomato-Request-Id", ctx.request_id)
+            redis_client = getattr(request.app.state, "redis", None)
+            background = BackgroundTask(emit_trace_event, redis_client, build_trace_event(ctx))
+
         return JSONResponse(
             status_code=exc.status_code,
-            headers=exc.headers,
+            headers=headers or None,
             content={
                 "error": {
                     "message": exc.message,
@@ -38,4 +59,5 @@ def register_error_handlers(app: FastAPI) -> None:
                     "code": exc.code,
                 }
             },
+            background=background,
         )

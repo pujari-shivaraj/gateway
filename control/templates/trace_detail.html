@@ -1,0 +1,79 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Trace {{ trace.request_id }} — Tomato AI Platform</title>
+  <style>
+    body {
+      margin: 0;
+      font-family: system-ui, -apple-system, sans-serif;
+      background: #f8fafc;
+      color: #0f172a;
+      padding: 1.5rem;
+      line-height: 1.55;
+    }
+    .wrap { max-width: 960px; margin: 0 auto; }
+    .card {
+      background: #fff;
+      border: 1px solid #e2e8f0;
+      border-radius: 10px;
+      padding: 1.25rem;
+      margin-bottom: 1rem;
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+      gap: 0.85rem;
+    }
+    .label { font-size: 0.75rem; color: #64748b; text-transform: uppercase; font-weight: 700; }
+    .val { font-size: 0.95rem; font-weight: 600; word-break: break-word; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+    pre {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 0.9rem;
+      border-radius: 8px;
+      overflow-x: auto;
+      white-space: pre-wrap;
+      word-break: break-word;
+      font-size: 0.875rem;
+    }
+    a { color: #1d4ed8; text-decoration: none; }
+    a:hover { text-decoration: underline; }
+  </style>
+</head>
+<body>
+  <main class="wrap">
+    <p><a href="/dashboard">&larr; Back to Dashboard</a></p>
+    <div class="card">
+      <h1>Trace <span class="mono">{{ trace.request_id }}</span></h1>
+      <div class="grid">
+        <div><div class="label">Timestamp</div><div class="val mono">{{ trace.ts }}</div></div>
+        <div><div class="label">Team</div><div class="val">{{ trace.team_name }}</div></div>
+        <div><div class="label">Key ID</div><div class="val mono">{{ trace.key_id or "—" }}</div></div>
+        <div><div class="label">Session ID</div><div class="val mono">{{ trace.session_id or "—" }}</div></div>
+        <div><div class="label">Policy / Stream</div><div class="val">{{ trace.policy or "—" }} / {{ "SSE" if trace.stream else "Sync" }}</div></div>
+        <div><div class="label">Provider / Model Used</div><div class="val">{{ trace.provider or "—" }} / <span class="mono">{{ trace.model_used or "—" }}</span></div></div>
+        <div><div class="label">Model Requested</div><div class="val mono">{{ trace.model_requested or "—" }}</div></div>
+        <div><div class="label">Status / Error Code</div><div class="val">{{ trace.status_code }} {% if trace.error_code %}(<span class="mono">{{ trace.error_code }}</span>){% endif %}</div></div>
+        <div><div class="label">Tokens (in / out / est)</div><div class="val mono">{{ trace.tokens_in }} / {{ trace.tokens_out }} (estimated={{ trace.usage_estimated }})</div></div>
+        <div><div class="label">Cost (INR)</div><div class="val mono">₹{{ "%.6f"|format(trace.cost_inr or 0) }}</div></div>
+        <div><div class="label">Latency Total / TTFT</div><div class="val mono">{{ trace.latency_ms if trace.latency_ms is not none else "—" }} ms / {{ trace.ttft_ms if trace.ttft_ms is not none else "—" }} ms</div></div>
+        <div><div class="label">Provider / Overhead</div><div class="val mono">{{ trace.provider_ms if trace.provider_ms is not none else "—" }} ms / {{ trace.overhead_ms if trace.overhead_ms is not none else "—" }} ms</div></div>
+        <div><div class="label">Fallbacks / Chaos</div><div class="val">{{ trace.fallbacks }} / {{ trace.chaos }}</div></div>
+        <div><div class="label">Cache Hit / Schema Repaired</div><div class="val">{{ trace.cache_hit if trace.cache_hit is not none else "N/A" }} / {{ trace.schema_repaired }}</div></div>
+        <div><div class="label">Redactions</div><div class="val mono">{{ trace.redactions }}</div></div>
+        <div><div class="label">Prompt Version</div><div class="val mono">{{ trace.prompt_name or "—" }} {% if trace.prompt_version is not none %}v{{ trace.prompt_version }}{% endif %}</div></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>Prompt Preview (Redacted, max 300 chars)</h2>
+      <pre>{{ trace.prompt_preview or "(empty)" }}</pre>
+      <h2>Response Preview (Redacted, max 300 chars)</h2>
+      <pre>{{ trace.response_preview or "(empty)" }}</pre>
+    </div>
+  </main>
+</body>
+</html>

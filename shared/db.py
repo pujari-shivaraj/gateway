@@ -88,3 +88,11 @@ async def fetchrow_with_retry(pool: asyncpg.Pool, query: str, *args: Any) -> asy
         return await pool.fetchrow(query, *args)
     except RETRYABLE_DB_ERRORS:
         return await pool.fetchrow(query, *args)
+
+
+async def fetch_with_retry(pool: asyncpg.Pool, query: str, *args: Any) -> list[asyncpg.Record]:
+    """Execute a multi-row query with one retry on transient connection errors."""
+    try:
+        return await pool.fetch(query, *args)
+    except RETRYABLE_DB_ERRORS:
+        return await pool.fetch(query, *args)

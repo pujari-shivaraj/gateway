@@ -1,7 +1,7 @@
-"""POST /v1/chat/completions handler (on the gateway hot path): auth, limits, routing, SSE, charging."""
+"""POST /v1/chat/completions handler (on the gateway hot path): auth, limits, routing, SSE, charging, tracing."""
 
+import asyncio
 from collections.abc import AsyncIterator
-from dataclasses import dataclass, field
 import json
 import time
 from typing import Any
@@ -22,6 +22,13 @@ from gateway.providers.openai_compat import OpenAICompatProvider, create_shared_
 from gateway.resilience import call_with_fallback, parse_chaos_header
 from gateway.router import candidates, configured_provider_keys, record_provider_ttft, sync_latency_stats
 from gateway.schema import consume_buffered_stream, enforce_response_schema, parse_response_format
+from gateway.traces import (
+    RequestContext,
+    build_trace_event,
+    emit_trace_event,
+    extract_prompt_preview,
+    extract_response_preview,
+)
 from shared.breaker import CircuitBreaker
 from shared.config import RESILIENCE_CONFIG, Settings, get_settings
 from shared.models import Team
@@ -29,6 +36,17 @@ from shared.pii import redact_messages
 from shared.pricing import cost_inr
 
 router = APIRouter(tags=["chat"])
+
+
+def init_request_context(request: Request) -> RequestContext:
+    """Create RequestContext before auth so even 401/429 responses emit trace events."""
+    raw_session = (request.headers.get("x-tomato-session") or "").strip()
+    ctx = RequestContext(
+        request_id=f"req_{uuid.uuid4().hex[:16]}",
+        session_id=raw_session[:128] or None,
+    )
+    request.state.ctx = ctx
+    return ctx
 
 
 class ChatCompletionRequest(BaseModel):
@@ -40,33 +58,6 @@ class ChatCompletionRequest(BaseModel):
     messages: list[dict[str, Any]] = Field(min_length=1)
     stream: bool = False
     stream_options: dict[str, Any] | None = None
-
-
-@dataclass
-class RequestContext:
-    """Mutable per-request state and timing metrics populated along the hot path."""
-
-    request_id: str
-    team: Team
-    model_requested: str
-    provider: str = ""
-    model_used: str = ""
-    started_at: float = field(default_factory=time.monotonic)
-    ttft_ms: float | None = None
-    total_ms: float | None = None
-    provider_ms: float | None = None
-    tokens_in: int = 0
-    tokens_out: int = 0
-    tokens_total: int | None = None
-    usage_estimated: bool = False
-    cost_inr: float = 0.0
-    cache_hit: bool = False
-    fallbacks: int = 0
-    redactions: dict[str, int] = field(default_factory=dict)
-    schema_repaired: bool = False
-    status: int = 200
-    error: str | None = None
-    rate_limit_headers: dict[str, str] = field(default_factory=dict)
 
 
 def _get_http_client(request: Request) -> httpx.AsyncClient:
@@ -238,22 +229,60 @@ async def _build_non_streaming_response(
 
     ctx.cost_inr = cost_inr(ctx.model_used, ctx.tokens_in, ctx.tokens_out, settings.USD_INR_RATE)
     ctx.total_ms = (time.monotonic() - ctx.started_at) * 1000.0
+    ctx.response_preview = extract_response_preview(response=result)
     background_tasks.add_task(
         _record_latency_background, ctx.provider, provider_ms, redis_client
     )
-    background_tasks.add_task(
-        charge_usage,
-        redis_client,
-        ctx.team.id,
-        tokens_total=ctx.tokens_total or 0,
-        cost_inr_amount=ctx.cost_inr,
-    )
+    if ctx.team is not None:
+        background_tasks.add_task(
+            charge_usage,
+            redis_client,
+            ctx.team.id,
+            tokens_total=ctx.tokens_total or 0,
+            cost_inr_amount=ctx.cost_inr,
+        )
+    if not ctx.trace_emitted:
+        ctx.trace_emitted = True
+        background_tasks.add_task(emit_trace_event, redis_client, build_trace_event(ctx))
     return JSONResponse(
         status_code=200,
         content=result,
         headers=_tomato_headers(ctx, include_cost=True),
         background=background_tasks,
     )
+
+
+def _schedule_stream_trace(
+    ctx: RequestContext,
+    redis_client,
+    background_tasks: BackgroundTasks,
+    *,
+    completed_cleanly: bool,
+    content_text: str = "",
+    tool_names: list[str] | None = None,
+) -> None:
+    """Finalize ctx timing/preview and emit trace event once from a stream generator finally block."""
+    if ctx.trace_emitted:
+        return
+    ctx.trace_emitted = True
+    if ctx.total_ms is None:
+        ctx.total_ms = (time.monotonic() - ctx.started_at) * 1000.0
+    if not completed_cleanly and ctx.status == 200:
+        ctx.error_code = ctx.error_code or "client_disconnected"
+    if not ctx.response_preview:
+        ctx.response_preview = extract_response_preview(
+            content_text=content_text,
+            tool_names=tool_names,
+            error_message=ctx.error,
+        )
+    trace_event = build_trace_event(ctx)
+    if completed_cleanly:
+        background_tasks.add_task(emit_trace_event, redis_client, trace_event)
+    else:
+        try:
+            asyncio.create_task(emit_trace_event(redis_client, trace_event))
+        except RuntimeError:
+            pass
 
 
 def _build_streaming_response(
@@ -269,7 +298,7 @@ def _build_streaming_response(
     redis_client,
     background_tasks: BackgroundTasks,
 ) -> StreamingResponse:
-    """Stream SSE chunks from an opened upstream iterator; charge usage after [DONE]."""
+    """Stream SSE chunks from an opened upstream iterator; charge usage and trace in finally."""
     client_wants_usage = bool((body.stream_options or {}).get("include_usage", False))
     stable_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
     stream_started = time.monotonic()
@@ -280,6 +309,9 @@ def _build_streaming_response(
     async def event_generator() -> AsyncIterator[str]:
         saw_usage = False
         output_chars = 0
+        text_chunks: list[str] = []
+        tool_names: list[str] = []
+        completed_cleanly = False
 
         def process_chunk(chunk: dict[str, Any]) -> str | None:
             nonlocal saw_usage, output_chars
@@ -288,30 +320,96 @@ def _build_streaming_response(
                 ctx.tokens_in, ctx.tokens_out, ctx.tokens_total = extracted
                 saw_usage = True
             output_chars += _count_chunk_chars(chunk)
+            for choice in chunk.get("choices") or []:
+                if not isinstance(choice, dict):
+                    continue
+                delta = choice.get("delta") or {}
+                if isinstance(delta.get("content"), str):
+                    text_chunks.append(delta["content"])
+                for tc in delta.get("tool_calls") or []:
+                    if isinstance(tc, dict):
+                        fn = tc.get("function") or {}
+                        if fn.get("name"):
+                            tool_names.append(str(fn["name"]))
             return _format_sse_chunk(chunk, stable_id, body.model, client_wants_usage)
 
         try:
-            if first_chunk is not None:
-                sse_line = process_chunk(first_chunk)
-                if sse_line is not None:
-                    yield sse_line
+            try:
+                if first_chunk is not None:
+                    sse_line = process_chunk(first_chunk)
+                    if sse_line is not None:
+                        yield sse_line
 
-            async for chunk in stream_iter:
-                sse_line = process_chunk(chunk)
-                if sse_line is not None:
-                    yield sse_line
-        except ProviderError as exc:
-            ctx.status = exc.status
-            ctx.error = exc.message
-            background_tasks.add_task(breaker.record_failure, ctx.provider, was_probe=is_probe)
-            if not saw_usage and output_chars > 0:
+                async for chunk in stream_iter:
+                    sse_line = process_chunk(chunk)
+                    if sse_line is not None:
+                        yield sse_line
+            except ProviderError as exc:
+                ctx.status = exc.status
+                ctx.error_code = "upstream_error"
+                ctx.error = exc.message
+                background_tasks.add_task(breaker.record_failure, ctx.provider, was_probe=is_probe)
+                if not saw_usage and output_chars > 0:
+                    ctx.tokens_in = _estimate_prompt_tokens(body.messages)
+                    ctx.tokens_out = _estimate_tokens(output_chars)
+                    ctx.tokens_total = ctx.tokens_in + ctx.tokens_out
+                    ctx.usage_estimated = True
+                    ctx.cost_inr = cost_inr(
+                        ctx.model_used, ctx.tokens_in, ctx.tokens_out, settings.USD_INR_RATE
+                    )
+                    if ctx.team is not None:
+                        background_tasks.add_task(
+                            charge_usage,
+                            redis_client,
+                            ctx.team.id,
+                            tokens_total=ctx.tokens_total or 0,
+                            cost_inr_amount=ctx.cost_inr,
+                        )
+                err_payload = {
+                    "error": {
+                        "message": exc.message,
+                        "type": "api_error",
+                        "code": "upstream_error",
+                    }
+                }
+                yield f"data: {json.dumps(err_payload)}\n\n"
+                yield "data: [DONE]\n\n"
+                completed_cleanly = True
+                return
+
+            ctx.provider_ms = (provider_ttft_ms or 0.0) + (time.monotonic() - stream_started) * 1000.0
+            if not saw_usage:
                 ctx.tokens_in = _estimate_prompt_tokens(body.messages)
                 ctx.tokens_out = _estimate_tokens(output_chars)
                 ctx.tokens_total = ctx.tokens_in + ctx.tokens_out
                 ctx.usage_estimated = True
-                ctx.cost_inr = cost_inr(
-                    ctx.model_used, ctx.tokens_in, ctx.tokens_out, settings.USD_INR_RATE
-                )
+                if client_wants_usage:
+                    synthetic_usage = {
+                        "id": stable_id,
+                        "object": "chat.completion.chunk",
+                        "created": int(time.time()),
+                        "model": body.model,
+                        "choices": [],
+                        "usage": {
+                            "prompt_tokens": ctx.tokens_in,
+                            "completion_tokens": ctx.tokens_out,
+                            "total_tokens": ctx.tokens_total,
+                        },
+                    }
+                    yield f"data: {json.dumps(synthetic_usage)}\n\n"
+
+            ctx.cost_inr = cost_inr(
+                ctx.model_used, ctx.tokens_in, ctx.tokens_out, settings.USD_INR_RATE
+            )
+            ctx.total_ms = (time.monotonic() - ctx.started_at) * 1000.0
+            yield "data: [DONE]\n\n"
+            completed_cleanly = True
+
+            background_tasks.add_task(breaker.record_success, ctx.provider, was_probe=is_probe)
+            background_tasks.add_task(
+                _record_latency_background, ctx.provider, provider_ttft_ms, redis_client
+            )
+            if ctx.team is not None:
                 background_tasks.add_task(
                     charge_usage,
                     redis_client,
@@ -319,55 +417,15 @@ def _build_streaming_response(
                     tokens_total=ctx.tokens_total or 0,
                     cost_inr_amount=ctx.cost_inr,
                 )
-            err_payload = {
-                "error": {
-                    "message": exc.message,
-                    "type": "api_error",
-                    "code": "upstream_error",
-                }
-            }
-            yield f"data: {json.dumps(err_payload)}\n\n"
-            yield "data: [DONE]\n\n"
-            return
-
-        ctx.provider_ms = (provider_ttft_ms or 0.0) + (time.monotonic() - stream_started) * 1000.0
-        if not saw_usage:
-            ctx.tokens_in = _estimate_prompt_tokens(body.messages)
-            ctx.tokens_out = _estimate_tokens(output_chars)
-            ctx.tokens_total = ctx.tokens_in + ctx.tokens_out
-            ctx.usage_estimated = True
-            if client_wants_usage:
-                synthetic_usage = {
-                    "id": stable_id,
-                    "object": "chat.completion.chunk",
-                    "created": int(time.time()),
-                    "model": body.model,
-                    "choices": [],
-                    "usage": {
-                        "prompt_tokens": ctx.tokens_in,
-                        "completion_tokens": ctx.tokens_out,
-                        "total_tokens": ctx.tokens_total,
-                    },
-                }
-                yield f"data: {json.dumps(synthetic_usage)}\n\n"
-
-        ctx.cost_inr = cost_inr(
-            ctx.model_used, ctx.tokens_in, ctx.tokens_out, settings.USD_INR_RATE
-        )
-        ctx.total_ms = (time.monotonic() - ctx.started_at) * 1000.0
-        yield "data: [DONE]\n\n"
-
-        background_tasks.add_task(breaker.record_success, ctx.provider, was_probe=is_probe)
-        background_tasks.add_task(
-            _record_latency_background, ctx.provider, provider_ttft_ms, redis_client
-        )
-        background_tasks.add_task(
-            charge_usage,
-            redis_client,
-            ctx.team.id,
-            tokens_total=ctx.tokens_total or 0,
-            cost_inr_amount=ctx.cost_inr,
-        )
+        finally:
+            _schedule_stream_trace(
+                ctx,
+                redis_client,
+                background_tasks,
+                completed_cleanly=completed_cleanly,
+                content_text="".join(text_chunks),
+                tool_names=tool_names,
+            )
 
     headers = {
         **_tomato_headers(ctx, include_cost=False),
@@ -417,51 +475,64 @@ def _build_buffered_schema_streaming_response(
     msg = choice.get("message") or {}
     content = str(msg.get("content") or "")
     finish_reason = str(choice.get("finish_reason") or "stop")
+    ctx.response_preview = extract_response_preview(response=result)
 
     async def event_generator() -> AsyncIterator[str]:
-        if content:
-            chunk_content = {
+        completed_cleanly = False
+        try:
+            if content:
+                chunk_content = {
+                    "id": stable_id,
+                    "object": "chat.completion.chunk",
+                    "created": created,
+                    "model": body.model,
+                    "choices": [{"index": 0, "delta": {"role": "assistant", "content": content}, "finish_reason": None}],
+                }
+                yield f"data: {json.dumps(chunk_content)}\n\n"
+            chunk_stop = {
                 "id": stable_id,
                 "object": "chat.completion.chunk",
                 "created": created,
                 "model": body.model,
-                "choices": [{"index": 0, "delta": {"role": "assistant", "content": content}, "finish_reason": None}],
+                "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
             }
-            yield f"data: {json.dumps(chunk_content)}\n\n"
-        chunk_stop = {
-            "id": stable_id,
-            "object": "chat.completion.chunk",
-            "created": created,
-            "model": body.model,
-            "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
-        }
-        yield f"data: {json.dumps(chunk_stop)}\n\n"
-        if client_wants_usage:
-            chunk_usage = {
-                "id": stable_id,
-                "object": "chat.completion.chunk",
-                "created": created,
-                "model": body.model,
-                "choices": [],
-                "usage": {
-                    "prompt_tokens": ctx.tokens_in,
-                    "completion_tokens": ctx.tokens_out,
-                    "total_tokens": ctx.tokens_total,
-                },
-            }
-            yield f"data: {json.dumps(chunk_usage)}\n\n"
-        yield "data: [DONE]\n\n"
+            yield f"data: {json.dumps(chunk_stop)}\n\n"
+            if client_wants_usage:
+                chunk_usage = {
+                    "id": stable_id,
+                    "object": "chat.completion.chunk",
+                    "created": created,
+                    "model": body.model,
+                    "choices": [],
+                    "usage": {
+                        "prompt_tokens": ctx.tokens_in,
+                        "completion_tokens": ctx.tokens_out,
+                        "total_tokens": ctx.tokens_total,
+                    },
+                }
+                yield f"data: {json.dumps(chunk_usage)}\n\n"
+            yield "data: [DONE]\n\n"
+            completed_cleanly = True
+        finally:
+            _schedule_stream_trace(
+                ctx,
+                redis_client,
+                background_tasks,
+                completed_cleanly=completed_cleanly,
+                content_text=content,
+            )
 
     background_tasks.add_task(
         _record_latency_background, ctx.provider, provider_ms, redis_client
     )
-    background_tasks.add_task(
-        charge_usage,
-        redis_client,
-        ctx.team.id,
-        tokens_total=ctx.tokens_total or 0,
-        cost_inr_amount=ctx.cost_inr,
-    )
+    if ctx.team is not None:
+        background_tasks.add_task(
+            charge_usage,
+            redis_client,
+            ctx.team.id,
+            tokens_total=ctx.tokens_total or 0,
+            cost_inr_amount=ctx.cost_inr,
+        )
     headers = {
         **_tomato_headers(ctx, include_cost=False),
         "Cache-Control": "no-cache",
@@ -479,11 +550,14 @@ def _build_buffered_schema_streaming_response(
 async def chat_completions(
     request: Request,
     background_tasks: BackgroundTasks,
+    ctx: RequestContext = Depends(init_request_context),
     team: Team = Depends(require_team),
 ):
-    """OpenAI-compatible /v1/chat/completions with limits, guardrails, routing, retries, and SSE."""
+    """OpenAI-compatible /v1/chat/completions with limits, guardrails, routing, retries, SSE, and tracing."""
+    ctx.team = team
     redis_client = getattr(request.app.state, "redis", None)
     rate_limit_headers = await check_limits(redis_client, team)
+    ctx.rate_limit_headers = rate_limit_headers
 
     try:
         raw_payload = await request.json()
@@ -496,13 +570,23 @@ async def chat_completions(
             code="invalid_request",
         ) from exc
 
-    schema_spec = parse_response_format(raw_payload.get("response_format"))
     settings = getattr(request.app.state, "settings", None) or get_settings()
+    chaos_providers = parse_chaos_header(
+        request.headers.get("x-tomato-chaos"),
+        enabled=settings.EVAL_HOOKS_ENABLED,
+    )
+    ctx.model_requested = body.model
+    ctx.stream = body.stream
+    ctx.chaos = bool(chaos_providers)
+
+    schema_spec = parse_response_format(raw_payload.get("response_format"))
     http_client = _get_http_client(request)
     breaker = _get_breaker(request)
 
-    # Redact PII before any message text leaves the gateway (including blocked-topic embeddings).
+    # Redact PII before any message text leaves the gateway (including embeddings and traces).
     redacted_messages, redactions = redact_messages(body.messages)
+    ctx.redactions = redactions
+    ctx.prompt_preview = extract_prompt_preview(redacted_messages)
     upstream_payload = {**raw_payload, "messages": redacted_messages}
     await check_blocked_topics(
         redacted_messages,
@@ -519,20 +603,6 @@ async def chat_completions(
             error_type="api_error",
             code="no_providers_configured",
         )
-
-    chaos_providers = parse_chaos_header(
-        request.headers.get("x-tomato-chaos"),
-        enabled=settings.EVAL_HOOKS_ENABLED,
-    )
-
-    ctx = RequestContext(
-        request_id=f"req_{uuid.uuid4().hex[:16]}",
-        team=team,
-        model_requested=body.model,
-        redactions=redactions,
-        rate_limit_headers=rate_limit_headers,
-    )
-    request.state.ctx = ctx
 
     provider_factory = _make_provider_factory(settings, http_client)
     outcome = await call_with_fallback(

@@ -5,13 +5,17 @@ from typing import Any
 import redis.asyncio as redis_async
 
 
-def create_redis_client(redis_url: str) -> redis_async.Redis:
+def create_redis_client(
+    redis_url: str,
+    *,
+    socket_timeout: float | None = 5.0,
+) -> redis_async.Redis:
     """Build an async Redis client configured for local redis:// and Upstash rediss:// URLs."""
     clean_url = redis_url.strip()
     kwargs: dict[str, Any] = {
         "decode_responses": True,
         "socket_connect_timeout": 5.0,
-        "socket_timeout": 5.0,
+        "socket_timeout": socket_timeout,
         "socket_keepalive": True,
         "retry_on_timeout": True,
     }

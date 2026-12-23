@@ -1,11 +1,26 @@
-"""FastAPI control-plane entrypoint (off the hot path); serves /health and a Jinja2 HTML placeholder."""
+"""FastAPI control-plane entrypoint (off the hot path): admin login, HTMX+Chart.js dashboard, and metrics/trace APIs."""
 
+import html
+import json
 from pathlib import Path
+from urllib.parse import parse_qs
 
-from fastapi import FastAPI, Request
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi import FastAPI, Request, Response
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 
+from control.auth import (
+    ADMIN_COOKIE_NAME,
+    compute_session_cookie,
+    has_valid_admin_cookie,
+    is_admin_authenticated,
+    is_https_request,
+    unauthorized_json_response,
+    verify_admin_token,
+)
+from control.queries import fetch_dashboard_data, fetch_trace_detail, normalize_window
+from shared.config import get_settings
+from shared.db import create_db_pool
 from shared.health import build_lifespan, run_health_check
 
 TEMPLATES_DIR = Path(__file__).resolve().parent / "templates"
@@ -18,6 +33,14 @@ app = FastAPI(
 )
 
 
+async def _get_db_pool(request: Request):
+    pool = getattr(request.app.state, "db_pool", None)
+    if pool is None:
+        pool = await create_db_pool(get_settings().DATABASE_URL)
+        request.app.state.db_pool = pool
+    return pool
+
+
 @app.get("/health")
 async def health(request: Request) -> JSONResponse:
     """Verify Postgres (SELECT 1) and Redis (PING) connectivity for the control service."""
@@ -26,9 +49,228 @@ async def health(request: Request) -> JSONResponse:
 
 @app.get("/", response_class=HTMLResponse)
 async def index(request: Request) -> HTMLResponse:
-    """Render the placeholder control-plane landing page."""
+    """Render the control-plane landing page."""
     return templates.TemplateResponse(
         request=request,
         name="index.html",
         context={"service": "control"},
     )
+
+
+@app.get("/login", response_class=HTMLResponse)
+async def login_page(request: Request) -> Response:
+    """Render the admin login form or redirect when already authenticated."""
+    if has_valid_admin_cookie(request):
+        return RedirectResponse(url="/dashboard", status_code=303)
+    return templates.TemplateResponse(
+        request=request,
+        name="login.html",
+        context={"error": None},
+    )
+
+
+@app.post("/login")
+async def login_submit(request: Request) -> Response:
+    """Validate ADMIN_TOKEN and issue an HttpOnly session cookie."""
+    raw_bytes = await request.body()
+    content_type = (request.headers.get("content-type") or "").lower()
+    token = ""
+    if "application/json" in content_type:
+        try:
+            body = json.loads(raw_bytes.decode("utf-8"))
+            if isinstance(body, dict):
+                token = str(body.get("token") or body.get("admin_token") or "")
+        except ValueError:
+            token = ""
+    else:
+        parsed = parse_qs(raw_bytes.decode("utf-8", errors="replace"), keep_blank_values=True)
+        token = (parsed.get("token") or parsed.get("admin_token") or [""])[0]
+
+    if not verify_admin_token(token):
+        return templates.TemplateResponse(
+            request=request,
+            name="login.html",
+            context={"error": "Invalid ADMIN_TOKEN."},
+            status_code=401,
+        )
+
+    cookie_val = compute_session_cookie(get_settings().ADMIN_TOKEN.strip())
+    resp = RedirectResponse(url="/dashboard", status_code=303)
+    resp.set_cookie(
+        key=ADMIN_COOKIE_NAME,
+        value=cookie_val,
+        httponly=True,
+        samesite="lax",
+        secure=is_https_request(request),
+        path="/",
+        max_age=60 * 60 * 24 * 7,
+    )
+    return resp
+
+
+@app.post("/logout")
+async def logout() -> RedirectResponse:
+    """Clear the admin session cookie and return to /login."""
+    resp = RedirectResponse(url="/login", status_code=303)
+    resp.delete_cookie(key=ADMIN_COOKIE_NAME, path="/")
+    return resp
+
+
+@app.get("/dashboard", response_class=HTMLResponse)
+async def dashboard(
+    request: Request,
+    window: str = "24h",
+    team: str = "",
+    provider: str = "",
+    status: str = "",
+) -> Response:
+    """Render the live HTMX + Chart.js gateway observability dashboard (cookie required)."""
+    if not is_admin_authenticated(request):
+        return RedirectResponse(url="/login", status_code=303)
+
+    try:
+        canon_window = normalize_window(window)
+    except ValueError as exc:
+        return HTMLResponse(content=f"<p>{exc}</p>", status_code=400)
+
+    pool = await _get_db_pool(request)
+    data = await fetch_dashboard_data(
+        pool,
+        window=canon_window,
+        team_filter=team,
+        provider_filter=provider,
+        status_filter=status,
+    )
+    chart_json = json.dumps(
+        {
+            "spend_by_team": data["spend_by_team"],
+            "requests_over_time": data["requests_over_time"],
+        }
+    ).replace("</", "<\\/")
+    return templates.TemplateResponse(
+        request=request,
+        name="dashboard.html",
+        context={
+            "data": data,
+            "chart_json": chart_json,
+            "filters": {"team": team, "provider": provider, "status": status},
+        },
+    )
+
+
+@app.get("/dashboard/partial", response_class=HTMLResponse)
+async def dashboard_partial(
+    request: Request,
+    window: str = "24h",
+    team: str = "",
+    provider: str = "",
+    status: str = "",
+) -> Response:
+    """Render the HTMX 10s-refresh partial containing KPIs, chart payload, and latest 50 traces."""
+    if not is_admin_authenticated(request):
+        return Response(status_code=401, headers={"HX-Redirect": "/login"})
+
+    try:
+        canon_window = normalize_window(window)
+    except ValueError as exc:
+        return HTMLResponse(content=f"<p>{exc}</p>", status_code=400)
+
+    pool = await _get_db_pool(request)
+    data = await fetch_dashboard_data(
+        pool,
+        window=canon_window,
+        team_filter=team,
+        provider_filter=provider,
+        status_filter=status,
+    )
+    chart_json = json.dumps(
+        {
+            "spend_by_team": data["spend_by_team"],
+            "requests_over_time": data["requests_over_time"],
+        }
+    ).replace("</", "<\\/")
+    return templates.TemplateResponse(
+        request=request,
+        name="dashboard_partial.html",
+        context={"data": data, "chart_json": chart_json},
+    )
+
+
+@app.get("/traces/{request_id}", response_class=HTMLResponse)
+async def trace_detail_page(request: Request, request_id: str) -> Response:
+    """Render single trace inspection page (cookie required)."""
+    if not is_admin_authenticated(request):
+        return RedirectResponse(url="/login", status_code=303)
+
+    pool = await _get_db_pool(request)
+    trace = await fetch_trace_detail(pool, request_id)
+    if trace is None:
+        safe_id = html.escape(request_id)
+        return HTMLResponse(
+            content=f"<h1>404</h1><p>Trace <code>{safe_id}</code> not found.</p><p><a href='/dashboard'>Back</a></p>",
+            status_code=404,
+        )
+    return templates.TemplateResponse(
+        request=request,
+        name="trace_detail.html",
+        context={"trace": trace},
+    )
+
+
+@app.get("/api/metrics")
+async def api_metrics(
+    request: Request,
+    window: str = "24h",
+    team: str = "",
+    provider: str = "",
+    status: str = "",
+) -> Response:
+    """JSON metrics summary, chart breakdowns, and recent traces (Bearer ADMIN_TOKEN or cookie)."""
+    if not is_admin_authenticated(request):
+        return unauthorized_json_response()
+
+    try:
+        canon_window = normalize_window(window)
+    except ValueError as exc:
+        return JSONResponse(
+            status_code=400,
+            content={
+                "error": {
+                    "message": str(exc),
+                    "type": "invalid_request_error",
+                    "code": "invalid_window",
+                }
+            },
+        )
+
+    pool = await _get_db_pool(request)
+    data = await fetch_dashboard_data(
+        pool,
+        window=canon_window,
+        team_filter=team,
+        provider_filter=provider,
+        status_filter=status,
+    )
+    return JSONResponse(status_code=200, content=data)
+
+
+@app.get("/api/traces/{request_id}")
+async def api_trace_detail(request: Request, request_id: str) -> Response:
+    """JSON single-trace lookup (Bearer ADMIN_TOKEN or cookie)."""
+    if not is_admin_authenticated(request):
+        return unauthorized_json_response()
+
+    pool = await _get_db_pool(request)
+    trace = await fetch_trace_detail(pool, request_id)
+    if trace is None:
+        return JSONResponse(
+            status_code=404,
+            content={
+                "error": {
+                    "message": f"Trace '{request_id}' not found.",
+                    "type": "not_found_error",
+                    "code": "trace_not_found",
+                }
+            },
+        )
+    return JSONResponse(status_code=200, content=trace)

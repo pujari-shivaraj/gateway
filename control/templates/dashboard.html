@@ -1,0 +1,271 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Tomato AI Platform — Observability Dashboard</title>
+  <script src="https://unpkg.com/htmx.org@2.0.4/dist/htmx.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js"></script>
+  <style>
+    :root {
+      --bg: #f8fafc;
+      --surface: #ffffff;
+      --border: #e2e8f0;
+      --text: #0f172a;
+      --muted: #64748b;
+      --accent: #dc2626;
+      --ok-bg: #ecfdf5;
+      --ok-fg: #065f46;
+      --err-bg: #fef2f2;
+      --err-fg: #991b1b;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: system-ui, -apple-system, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+    }
+    header {
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+      padding: 0.9rem 1.5rem;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.75rem;
+    }
+    header h1 { margin: 0; font-size: 1.2rem; }
+    .container { max-width: 1360px; margin: 0 auto; padding: 1.25rem; }
+    .toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.75rem;
+      align-items: flex-end;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 0.9rem 1rem;
+      margin-bottom: 1rem;
+    }
+    .windows { display: flex; gap: 0.35rem; }
+    .win-btn {
+      padding: 0.45rem 0.8rem;
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      text-decoration: none;
+      color: var(--text);
+      font-size: 0.88rem;
+      font-weight: 600;
+      background: #fff;
+    }
+    .win-btn.active { background: var(--accent); border-color: var(--accent); color: #fff; }
+    .field { display: flex; flex-direction: column; gap: 0.25rem; }
+    .field label { font-size: 0.75rem; font-weight: 600; color: var(--muted); text-transform: uppercase; }
+    select, button.btn {
+      padding: 0.45rem 0.65rem;
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      background: #fff;
+      font-size: 0.88rem;
+    }
+    button.btn.primary { background: #0f172a; color: #fff; border-color: #0f172a; cursor: pointer; }
+    button.btn.ghost { background: #fff; color: var(--muted); cursor: pointer; }
+    .kpis {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+      gap: 0.75rem;
+      margin-bottom: 1rem;
+    }
+    .kpi, .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 0.9rem 1rem;
+    }
+    .kpi .label { font-size: 0.78rem; color: var(--muted); font-weight: 600; text-transform: uppercase; }
+    .kpi .val { font-size: 1.35rem; font-weight: 700; margin-top: 0.2rem; }
+    .charts {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));
+      gap: 1rem;
+      margin-bottom: 1rem;
+    }
+    .chart-box { height: 240px; position: relative; }
+    h2 { margin: 0 0 0.65rem; font-size: 1rem; }
+    .table-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      flex-wrap: wrap;
+      gap: 0.5rem;
+      margin-bottom: 0.5rem;
+    }
+    .table-wrap { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; font-size: 0.85rem; }
+    th, td { text-align: left; padding: 0.55rem 0.6rem; border-bottom: 1px solid var(--border); vertical-align: top; }
+    th { font-size: 0.75rem; text-transform: uppercase; color: var(--muted); font-weight: 700; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+    .nowrap { white-space: nowrap; }
+    .small { font-size: 0.78rem; }
+    .muted { color: var(--muted); }
+    .preview { max-width: 280px; word-break: break-word; color: #334155; }
+    .pill, .badge, .tag {
+      display: inline-block;
+      padding: 0.12rem 0.45rem;
+      border-radius: 999px;
+      font-size: 0.75rem;
+      font-weight: 600;
+    }
+    .pill.ok, .tag.ok { background: var(--ok-bg); color: var(--ok-fg); }
+    .pill.err { background: var(--err-bg); color: var(--err-fg); }
+    .badge { background: #eff6ff; color: #1d4ed8; }
+    .tag { background: #f1f5f9; color: #334155; margin-right: 0.2rem; }
+    .tag.warn { background: #fef3c7; color: #92400e; }
+    .empty { color: var(--muted); text-align: center; padding: 1.5rem 0; }
+    a { color: #1d4ed8; text-decoration: none; }
+    a:hover { text-decoration: underline; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Tomato AI Platform &mdash; Gateway Observability</h1>
+    <form method="post" action="/logout">
+      <button class="btn ghost" type="submit">Sign Out</button>
+    </form>
+  </header>
+
+  <main class="container">
+    <form id="dashboard-filters" class="toolbar" method="get" action="/dashboard">
+      <input type="hidden" name="window" value="{{ data.window }}" />
+      <div class="field">
+        <label>Window</label>
+        <div class="windows">
+          {% for w, label in [("1h", "1 h"), ("24h", "24 h"), ("7d", "7 d")] %}
+          <a class="win-btn {% if data.window == w %}active{% endif %}"
+             href="/dashboard?window={{ w }}&team={{ filters.team | urlencode }}&provider={{ filters.provider | urlencode }}&status={{ filters.status | urlencode }}">
+            {{ label }}
+          </a>
+          {% endfor %}
+        </div>
+      </div>
+
+      <div class="field">
+        <label for="team">Team</label>
+        <select id="team" name="team">
+          <option value="">All teams</option>
+          {% for t in data.filter_options.teams %}
+          <option value="{{ t.value }}" {% if filters.team == t.value %}selected{% endif %}>{{ t.label }}</option>
+          {% endfor %}
+        </select>
+      </div>
+
+      <div class="field">
+        <label for="provider">Provider</label>
+        <select id="provider" name="provider">
+          <option value="">All providers</option>
+          {% for p in data.filter_options.providers %}
+          <option value="{{ p }}" {% if filters.provider == p %}selected{% endif %}>{{ p }}</option>
+          {% endfor %}
+        </select>
+      </div>
+
+      <div class="field">
+        <label for="status">Status</label>
+        <select id="status" name="status">
+          <option value="">All statuses</option>
+          <option value="ok" {% if filters.status == "ok" %}selected{% endif %}>2xx / 3xx OK</option>
+          <option value="error" {% if filters.status == "error" %}selected{% endif %}>4xx / 5xx Errors</option>
+          {% for code in ["200", "400", "401", "422", "429", "502"] %}
+          <option value="{{ code }}" {% if filters.status == code %}selected{% endif %}>HTTP {{ code }}</option>
+          {% endfor %}
+        </select>
+      </div>
+
+      <button class="btn primary" type="submit">Apply Filters</button>
+    </form>
+
+    <section class="charts" aria-label="Charts">
+      <div class="card">
+        <h2>Spend by Team (INR)</h2>
+        <div class="chart-box"><canvas id="spendChart"></canvas></div>
+      </div>
+      <div class="card">
+        <h2>Requests Over Time</h2>
+        <div class="chart-box"><canvas id="requestsChart"></canvas></div>
+      </div>
+    </section>
+
+    <div
+      id="live-panel"
+      hx-get="/dashboard/partial"
+      hx-trigger="every 10s"
+      hx-include="#dashboard-filters"
+      hx-swap="innerHTML"
+    >
+      {% include "dashboard_partial.html" %}
+    </div>
+  </main>
+
+  <script>
+    let spendChart = null;
+    let requestsChart = null;
+
+    function syncChartsFromDom() {
+      const el = document.getElementById("chart-data");
+      if (!el || typeof Chart === "undefined") return;
+      const payload = JSON.parse(el.textContent || "{}");
+
+      const spendLabels = (payload.spend_by_team || []).map(r => r.team_name);
+      const spendValues = (payload.spend_by_team || []).map(r => r.spend_inr);
+
+      const timeLabels = (payload.requests_over_time || []).map(r => r.bucket.slice(0, 16).replace("T", " "));
+      const reqCounts = (payload.requests_over_time || []).map(r => r.requests);
+      const errCounts = (payload.requests_over_time || []).map(r => r.errors);
+
+      if (!spendChart) {
+        spendChart = new Chart(document.getElementById("spendChart"), {
+          type: "bar",
+          data: {
+            labels: spendLabels,
+            datasets: [{ label: "Spend (INR)", data: spendValues, backgroundColor: "#dc2626" }]
+          },
+          options: { responsive: true, maintainAspectRatio: false, scales: { y: { beginAtZero: true } } }
+        });
+      } else {
+        spendChart.data.labels = spendLabels;
+        spendChart.data.datasets[0].data = spendValues;
+        spendChart.update("none");
+      }
+
+      if (!requestsChart) {
+        requestsChart = new Chart(document.getElementById("requestsChart"), {
+          type: "line",
+          data: {
+            labels: timeLabels,
+            datasets: [
+              { label: "Total Requests", data: reqCounts, borderColor: "#2563eb", tension: 0.25 },
+              { label: "Errors", data: errCounts, borderColor: "#dc2626", tension: 0.25 }
+            ]
+          },
+          options: { responsive: true, maintainAspectRatio: false, scales: { y: { beginAtZero: true } } }
+        });
+      } else {
+        requestsChart.data.labels = timeLabels;
+        requestsChart.data.datasets[0].data = reqCounts;
+        requestsChart.data.datasets[1].data = errCounts;
+        requestsChart.update("none");
+      }
+    }
+
+    document.addEventListener("DOMContentLoaded", syncChartsFromDom);
+    document.body.addEventListener("htmx:afterSwap", function (evt) {
+      if (evt.detail && evt.detail.target && evt.detail.target.id === "live-panel") {
+        syncChartsFromDom();
+      }
+    });
+  </script>
+</body>
+</html>

@@ -1,0 +1,76 @@
+<section class="kpis" aria-label="Gateway performance metrics">
+  <div class="kpi"><div class="label">Requests</div><div class="val">{{ data.request_count }}</div></div>
+  <div class="kpi"><div class="label">p50 Latency</div><div class="val">{{ "%.1f"|format(data.p50_latency_ms) }} ms</div></div>
+  <div class="kpi"><div class="label">p95 Latency</div><div class="val">{{ "%.1f"|format(data.p95_latency_ms) }} ms</div></div>
+  <div class="kpi"><div class="label">p95 Gateway Overhead</div><div class="val">{{ "%.1f"|format(data.p95_overhead_ms) }} ms</div></div>
+  <div class="kpi"><div class="label">Error Rate</div><div class="val">{{ "%.1f"|format(data.error_rate * 100) }}%</div></div>
+  <div class="kpi"><div class="label">Cache Hit Rate</div><div class="val">{{ "%.1f"|format(data.cache_hit_rate * 100) }}%</div></div>
+  <div class="kpi"><div class="label">Fallbacks</div><div class="val">{{ data.fallback_count }}</div></div>
+  <div class="kpi"><div class="label">Total Spend</div><div class="val">₹{{ "%.4f"|format(data.total_spend_inr) }}</div></div>
+</section>
+
+<script id="chart-data" type="application/json">{{ chart_json | safe }}</script>
+
+<section class="card table-wrap" aria-label="Latest 50 traces">
+  <div class="table-header">
+    <h2>Latest Traces ({{ data.traces | length }})</h2>
+    <span class="muted">Window: {{ data.window }} &middot; Auto-refreshes every 10 s</span>
+  </div>
+  {% if data.traces %}
+  <table>
+    <thead>
+      <tr>
+        <th>Time (UTC)</th>
+        <th>Request ID</th>
+        <th>Team</th>
+        <th>Provider / Model</th>
+        <th>Status</th>
+        <th>Tokens</th>
+        <th>Cost (INR)</th>
+        <th>Latency / Overhead</th>
+        <th>Flags</th>
+        <th>Prompt Preview</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for tr in data.traces %}
+      <tr>
+        <td class="mono nowrap">{{ tr.ts[:19].replace("T", " ") }}</td>
+        <td class="mono nowrap"><a href="/traces/{{ tr.request_id }}">{{ tr.request_id }}</a></td>
+        <td>{{ tr.team_name }}</td>
+        <td>
+          <span class="badge">{{ tr.provider or "—" }}</span>
+          <span class="mono small">{{ tr.model_used or tr.model_requested or "—" }}</span>
+        </td>
+        <td>
+          {% if tr.status_code >= 400 %}
+          <span class="pill err">{{ tr.status_code }}{% if tr.error_code %} {{ tr.error_code }}{% endif %}</span>
+          {% else %}
+          <span class="pill ok">{{ tr.status_code }}</span>
+          {% endif %}
+        </td>
+        <td class="mono">{{ tr.tokens_in }}/{{ tr.tokens_out }}{% if tr.usage_estimated %}*{% endif %}</td>
+        <td class="mono">₹{{ "%.6f"|format(tr.cost_inr or 0) }}</td>
+        <td class="mono">
+          {{ "%.1f"|format(tr.latency_ms) if tr.latency_ms is not none else "—" }} ms
+          {% if tr.overhead_ms is not none %}
+          <span class="muted small">({{ "%.1f"|format(tr.overhead_ms) }} ovh)</span>
+          {% endif %}
+        </td>
+        <td class="small">
+          {% if tr.stream %}<span class="tag">SSE</span>{% endif %}
+          {% if tr.fallbacks %}<span class="tag warn">fb:{{ tr.fallbacks }}</span>{% endif %}
+          {% if tr.chaos %}<span class="tag warn">chaos</span>{% endif %}
+          {% if tr.schema_repaired %}<span class="tag">repaired</span>{% endif %}
+          {% if tr.redactions %}<span class="tag">pii:{{ tr.redactions.values() | sum }}</span>{% endif %}
+          {% if tr.cache_hit is sameas true %}<span class="tag ok">cache-hit</span>{% endif %}
+        </td>
+        <td class="preview">{{ tr.prompt_preview or "—" }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <p class="empty">No traces recorded in the selected window/filters yet.</p>
+  {% endif %}
+</section>
