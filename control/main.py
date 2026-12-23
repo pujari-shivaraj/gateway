@@ -1,5 +1,6 @@
 """FastAPI control-plane entrypoint (off the hot path): admin login, HTMX+Chart.js dashboard, and metrics/trace APIs."""
 
+import asyncio
 import html
 import json
 import logging
@@ -10,6 +11,7 @@ from uuid import UUID
 from fastapi import FastAPI, Request, Response
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
+import httpx
 from pydantic import BaseModel, Field, ValidationError
 from redis.exceptions import RedisError
 
@@ -22,23 +24,54 @@ from control.auth import (
     unauthorized_json_response,
     verify_admin_token,
 )
+from control.evals import run_eval_loop
 from control.queries import (
     DuplicatePromptError,
     add_prompt_version,
+    create_eval_run,
     create_prompt_record,
     fetch_active_key_hashes_for_team,
     fetch_dashboard_data,
+    fetch_eval_run_detail,
     fetch_trace_detail,
+    list_eval_datasets_and_runs,
     list_prompts_with_versions,
     normalize_window,
     promote_prompt_version,
     update_team_cache_settings,
 )
+from shared.catalog import build_catalog
 from shared.config import get_settings
 from shared.db import create_db_pool
 from shared.health import build_lifespan, run_health_check
 
 logger = logging.getLogger(__name__)
+
+
+async def _on_control_startup(app: FastAPI) -> None:
+    """Start the background eval runner loop alongside shared httpx client."""
+    app.state.eval_stop_event = asyncio.Event()
+    app.state.eval_http_client = httpx.AsyncClient(
+        timeout=httpx.Timeout(connect=5.0, read=70.0, write=10.0, pool=5.0)
+    )
+    app.state.eval_runner_task = asyncio.create_task(run_eval_loop(app))
+
+
+async def _on_control_shutdown(app: FastAPI) -> None:
+    """Gracefully stop background eval runner task and close its httpx client."""
+    stop_event = getattr(app.state, "eval_stop_event", None)
+    if stop_event is not None:
+        stop_event.set()
+    task = getattr(app.state, "eval_runner_task", None)
+    if task is not None:
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+    eval_client = getattr(app.state, "eval_http_client", None)
+    if eval_client is not None:
+        await eval_client.aclose()
 
 
 class TeamCachePatchRequest(BaseModel):
@@ -72,13 +105,26 @@ class PromptPromoteRequest(BaseModel):
 
     version: int = Field(ge=1)
 
+
+class EvalRunCreateRequest(BaseModel):
+    """Validated payload for POST /api/evals/runs."""
+
+    dataset_id: UUID
+    versions: list[int] = Field(min_length=1)
+    models: list[str] = Field(min_length=1)
+
+
 TEMPLATES_DIR = Path(__file__).resolve().parent / "templates"
 templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
 
 app = FastAPI(
     title="Tomato AI Control Plane",
     version="0.1.0",
-    lifespan=build_lifespan("control"),
+    lifespan=build_lifespan(
+        "control",
+        on_startup=_on_control_startup,
+        on_shutdown=_on_control_shutdown,
+    ),
 )
 
 
@@ -483,23 +529,26 @@ async def prompts_add_version_form(request: Request, prompt_name: str) -> Respon
 
 @app.post("/prompts/{prompt_name}/promote")
 async def prompts_promote_form(request: Request, prompt_name: str) -> Response:
-    """Handle Promote button form post from /prompts."""
+    """Handle Promote button form post from /prompts or /evals/runs/{id}."""
     if not is_admin_authenticated(request):
         return RedirectResponse(url="/login", status_code=303)
 
     raw_bytes = await request.body()
     parsed = parse_qs(raw_bytes.decode("utf-8", errors="replace"), keep_blank_values=True)
     raw_ver = (parsed.get("version") or [""])[0].strip()
+    redirect_to = (parsed.get("redirect_to") or [""])[0].strip()
+    safe_redirect = redirect_to if (redirect_to.startswith("/") and not redirect_to.startswith("//")) else "/prompts"
+    sep = "&" if "?" in safe_redirect else "?"
     if not raw_ver.isdigit():
-        return RedirectResponse(url="/prompts?msg=Invalid+version", status_code=303)
+        return RedirectResponse(url=f"{safe_redirect}{sep}msg=Invalid+version", status_code=303)
 
     pool = await _get_db_pool(request)
     promoted = await promote_prompt_version(pool, prompt_name, int(raw_ver))
     if promoted is None:
-        return RedirectResponse(url="/prompts?msg=Prompt+version+not+found", status_code=303)
+        return RedirectResponse(url=f"{safe_redirect}{sep}msg=Prompt+version+not+found", status_code=303)
 
     msg_text = f"Promoted {promoted['name']} to v{promoted['active_version']}"
-    return RedirectResponse(url=f"/prompts?msg={quote_plus(msg_text)}", status_code=303)
+    return RedirectResponse(url=f"{safe_redirect}{sep}msg={quote_plus(msg_text)}", status_code=303)
 
 
 @app.get("/api/prompts")
@@ -637,3 +686,179 @@ async def api_promote_prompt_version(request: Request, prompt_name: str) -> Resp
             },
         )
     return JSONResponse(status_code=200, content=promoted)
+
+
+def _available_eval_models() -> list[str]:
+    settings = get_settings()
+    catalog_models = [entry.model_id for entry in build_catalog(settings)]
+    if "mock" not in catalog_models:
+        catalog_models.append("mock")
+    return catalog_models
+
+
+@app.get("/evals", response_class=HTMLResponse)
+async def evals_page(request: Request, msg: str = "") -> Response:
+    """Render /evals listing eval datasets, runs, and the New Run submission form."""
+    if not is_admin_authenticated(request):
+        return RedirectResponse(url="/login", status_code=303)
+
+    pool = await _get_db_pool(request)
+    data = await list_eval_datasets_and_runs(pool)
+    return templates.TemplateResponse(
+        request=request,
+        name="evals.html",
+        context={
+            "datasets": data["datasets"],
+            "runs": data["runs"],
+            "models": _available_eval_models(),
+            "flash_msg": msg,
+        },
+    )
+
+
+@app.post("/evals/runs")
+async def evals_create_run_form(request: Request) -> Response:
+    """Queue a new eval run from the /evals New Run HTML form."""
+    if not is_admin_authenticated(request):
+        return RedirectResponse(url="/login", status_code=303)
+
+    raw_bytes = await request.body()
+    parsed = parse_qs(raw_bytes.decode("utf-8", errors="replace"), keep_blank_values=True)
+    raw_ds_id = (parsed.get("dataset_id") or [""])[0].strip()
+    raw_versions = parsed.get("versions") or []
+    model_1 = (parsed.get("model_1") or [""])[0].strip()
+    model_2 = (parsed.get("model_2") or [""])[0].strip()
+
+    try:
+        ds_uuid = UUID(raw_ds_id)
+    except ValueError:
+        return RedirectResponse(url="/evals?msg=Select+a+valid+dataset", status_code=303)
+
+    versions: list[int] = []
+    for rv in raw_versions:
+        for tok in rv.split(","):
+            tok = tok.strip()
+            if tok.isdigit() and int(tok) >= 1:
+                versions.append(int(tok))
+    models = [m for m in (model_1, model_2) if m]
+
+    if not versions or not models:
+        return RedirectResponse(url="/evals?msg=Select+at+least+one+version+and+model", status_code=303)
+
+    pool = await _get_db_pool(request)
+    created = await create_eval_run(
+        pool,
+        dataset_id=ds_uuid,
+        versions=versions,
+        models=models,
+    )
+    if created is None:
+        return RedirectResponse(url="/evals?msg=Dataset+not+found", status_code=303)
+
+    return RedirectResponse(url=f"/evals/runs/{created['id']}", status_code=303)
+
+
+@app.get("/evals/runs/{run_id}", response_class=HTMLResponse)
+async def eval_run_detail_page(request: Request, run_id: str, msg: str = "") -> Response:
+    """Render version x model accuracy/latency/cost matrix, Promote button, and per-case drill-down."""
+    if not is_admin_authenticated(request):
+        return RedirectResponse(url="/login", status_code=303)
+
+    try:
+        run_uuid = UUID(run_id)
+    except ValueError:
+        safe_id = html.escape(run_id)
+        return HTMLResponse(content=f"<h1>400</h1><p>Invalid run id <code>{safe_id}</code>.</p>", status_code=400)
+
+    pool = await _get_db_pool(request)
+    run_detail = await fetch_eval_run_detail(pool, run_uuid)
+    if run_detail is None:
+        safe_id = html.escape(run_id)
+        return HTMLResponse(
+            content=f"<h1>404</h1><p>Eval run <code>{safe_id}</code> not found.</p><p><a href='/evals'>Back</a></p>",
+            status_code=404,
+        )
+
+    return templates.TemplateResponse(
+        request=request,
+        name="eval_run_detail.html",
+        context={"run": run_detail, "flash_msg": msg},
+    )
+
+
+@app.post("/api/evals/runs")
+async def api_create_eval_run(request: Request) -> Response:
+    """Create a queued eval run via JSON API (Bearer ADMIN_TOKEN or cookie)."""
+    if not is_admin_authenticated(request):
+        return unauthorized_json_response()
+
+    try:
+        raw_body = await request.json()
+        payload = EvalRunCreateRequest.model_validate(raw_body)
+    except (ValueError, ValidationError) as exc:
+        return JSONResponse(
+            status_code=422,
+            content={
+                "error": {
+                    "message": f"Invalid eval run payload: {exc}",
+                    "type": "invalid_request_error",
+                    "code": "invalid_request",
+                }
+            },
+        )
+
+    pool = await _get_db_pool(request)
+    created = await create_eval_run(
+        pool,
+        dataset_id=payload.dataset_id,
+        versions=payload.versions,
+        models=payload.models,
+    )
+    if created is None:
+        return JSONResponse(
+            status_code=404,
+            content={
+                "error": {
+                    "message": f"Dataset '{payload.dataset_id}' not found.",
+                    "type": "not_found_error",
+                    "code": "dataset_not_found",
+                }
+            },
+        )
+    return JSONResponse(status_code=201, content=created)
+
+
+@app.get("/api/evals/runs/{run_id}")
+async def api_get_eval_run(request: Request, run_id: str) -> Response:
+    """Return JSON eval run status, version x model matrix, and per-case results."""
+    if not is_admin_authenticated(request):
+        return unauthorized_json_response()
+
+    try:
+        run_uuid = UUID(run_id)
+    except ValueError:
+        return JSONResponse(
+            status_code=422,
+            content={
+                "error": {
+                    "message": f"Invalid run UUID '{run_id}'.",
+                    "type": "invalid_request_error",
+                    "code": "invalid_request",
+                }
+            },
+        )
+
+    pool = await _get_db_pool(request)
+    run_detail = await fetch_eval_run_detail(pool, run_uuid)
+    if run_detail is None:
+        return JSONResponse(
+            status_code=404,
+            content={
+                "error": {
+                    "message": f"Eval run '{run_id}' not found.",
+                    "type": "not_found_error",
+                    "code": "eval_run_not_found",
+                }
+            },
+        )
+    return JSONResponse(status_code=200, content=run_detail)

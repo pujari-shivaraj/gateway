@@ -3,6 +3,7 @@
 from datetime import datetime, timedelta
 import difflib
 import json
+import statistics
 from typing import Any
 from uuid import UUID
 
@@ -648,4 +649,292 @@ async def promote_prompt_version(
         "active_version": int(r_data["version"]),
         "version_id": str(r_data["version_id"]),
         "promoted_at": promoted_at.isoformat() if isinstance(promoted_at, datetime) else promoted_at,
+    }
+
+
+LIST_EVAL_DATASETS_SQL = """
+SELECT
+    d.id,
+    d.name,
+    d.prompt_name,
+    d.created_at,
+    COUNT(DISTINCT c.id)::int AS case_count,
+    COALESCE(
+        ARRAY_AGG(DISTINCT pv.version ORDER BY pv.version)
+            FILTER (WHERE pv.version IS NOT NULL),
+        '{}'
+    ) AS available_versions
+FROM eval_datasets d
+LEFT JOIN eval_cases c ON c.dataset_id = d.id
+LEFT JOIN prompts p ON p.name = d.prompt_name
+LEFT JOIN prompt_versions pv ON pv.prompt_id = p.id
+GROUP BY d.id, d.name, d.prompt_name, d.created_at
+ORDER BY d.name ASC
+"""
+
+LIST_EVAL_RUNS_SQL = """
+SELECT
+    r.id,
+    r.dataset_id,
+    d.name AS dataset_name,
+    d.prompt_name,
+    r.status,
+    r.config,
+    r.created_at,
+    r.finished_at,
+    (SELECT COUNT(*)::int FROM eval_results er WHERE er.run_id = r.id) AS result_count
+FROM eval_runs r
+JOIN eval_datasets d ON d.id = r.dataset_id
+ORDER BY r.created_at DESC
+LIMIT 30
+"""
+
+
+def _parse_json_any(val: Any) -> Any:
+    if isinstance(val, (dict, list)):
+        return val
+    if isinstance(val, str) and val.strip():
+        try:
+            return json.loads(val)
+        except ValueError:
+            return {}
+    return {}
+
+
+def compute_eval_matrix(
+    versions: list[int],
+    models: list[str],
+    results: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Aggregate version x model cells with accuracy %, p50 latency, and avg/total INR cost."""
+    grouped: dict[tuple[int, str], list[dict[str, Any]]] = {}
+    for res in results:
+        key = (int(res["prompt_version"]), str(res["model"]))
+        grouped.setdefault(key, []).append(res)
+
+    cells: list[dict[str, Any]] = []
+    for ver in versions:
+        for model in models:
+            rows = grouped.get((int(ver), model), [])
+            count = len(rows)
+            latencies = sorted(
+                float(r["latency_ms"])
+                for r in rows
+                if r.get("latency_ms") is not None
+            )
+            costs = [float(r.get("cost_inr") or 0.0) for r in rows]
+            scores = [float(r.get("score") or 0.0) for r in rows]
+            err_count = sum(1 for r in rows if r.get("error"))
+
+            accuracy_pct = round((sum(scores) / count) * 100.0, 1) if count > 0 else 0.0
+            p50_latency = round(float(statistics.median(latencies)), 2) if latencies else 0.0
+            total_cost = round(sum(costs), 6)
+            avg_cost = round(total_cost / count, 6) if count > 0 else 0.0
+
+            cells.append(
+                {
+                    "prompt_version": int(ver),
+                    "model": model,
+                    "count": count,
+                    "accuracy_pct": accuracy_pct,
+                    "p50_latency_ms": p50_latency,
+                    "avg_cost_inr": avg_cost,
+                    "total_cost_inr": total_cost,
+                    "error_count": err_count,
+                }
+            )
+    return cells
+
+
+async def list_eval_datasets_and_runs(pool) -> dict[str, list[dict[str, Any]]]:
+    """List eval datasets (with available prompt versions) and recent eval runs."""
+    ds_rows = await fetch_with_retry(pool, LIST_EVAL_DATASETS_SQL)
+    run_rows = await fetch_with_retry(pool, LIST_EVAL_RUNS_SQL)
+
+    datasets = []
+    for raw_d in ds_rows:
+        d = dict(raw_d)
+        datasets.append(
+            {
+                "id": str(d["id"]),
+                "name": str(d["name"]),
+                "prompt_name": str(d["prompt_name"]),
+                "case_count": int(d.get("case_count") or 0),
+                "available_versions": [int(v) for v in (d.get("available_versions") or [])],
+                "created_at": d["created_at"].isoformat() if isinstance(d.get("created_at"), datetime) else d.get("created_at"),
+            }
+        )
+
+    runs = []
+    for raw_r in run_rows:
+        r = dict(raw_r)
+        cfg = _parse_json_any(r.get("config"))
+        if not isinstance(cfg, dict):
+            cfg = {}
+        runs.append(
+            {
+                "id": str(r["id"]),
+                "dataset_id": str(r["dataset_id"]),
+                "dataset_name": str(r["dataset_name"]),
+                "prompt_name": str(r["prompt_name"]),
+                "status": str(r["status"]),
+                "versions": [int(v) for v in (cfg.get("versions") or [])],
+                "models": [str(m) for m in (cfg.get("models") or [])],
+                "result_count": int(r.get("result_count") or 0),
+                "created_at": r["created_at"].isoformat() if isinstance(r.get("created_at"), datetime) else r.get("created_at"),
+                "finished_at": r["finished_at"].isoformat() if isinstance(r.get("finished_at"), datetime) else r.get("finished_at"),
+            }
+        )
+    return {"datasets": datasets, "runs": runs}
+
+
+async def create_eval_run(
+    pool,
+    *,
+    dataset_id: UUID,
+    versions: list[int],
+    models: list[str],
+) -> dict[str, Any] | None:
+    """Queue a new eval run comparing versions x models on dataset_id."""
+    ds = await fetchrow_with_retry(
+        pool,
+        "SELECT id, name, prompt_name FROM eval_datasets WHERE id = $1",
+        dataset_id,
+    )
+    if ds is None:
+        return None
+    clean_versions = sorted({int(v) for v in versions})
+    clean_models = []
+    seen_models: set[str] = set()
+    for m in models:
+        cm = m.strip()
+        if cm and cm not in seen_models:
+            seen_models.add(cm)
+            clean_models.append(cm)
+
+    cfg = {"versions": clean_versions, "models": clean_models}
+    row = await fetchrow_with_retry(
+        pool,
+        """
+        INSERT INTO eval_runs (dataset_id, status, config)
+        VALUES ($1, 'queued', $2::jsonb)
+        RETURNING id, dataset_id, status, config, created_at, finished_at
+        """,
+        dataset_id,
+        json.dumps(cfg),
+    )
+    data = dict(row)
+    return {
+        "id": str(data["id"]),
+        "dataset_id": str(data["dataset_id"]),
+        "dataset_name": str(ds["name"]),
+        "prompt_name": str(ds["prompt_name"]),
+        "status": str(data["status"]),
+        "versions": clean_versions,
+        "models": clean_models,
+        "created_at": data["created_at"].isoformat() if isinstance(data.get("created_at"), datetime) else data.get("created_at"),
+        "finished_at": None,
+    }
+
+
+async def fetch_eval_run_detail(pool, run_id: UUID) -> dict[str, Any] | None:
+    """Fetch eval run metadata, version x model matrix, and per-case drill-down results."""
+    run_row = await fetchrow_with_retry(
+        pool,
+        """
+        SELECT
+            r.id, r.dataset_id, r.status, r.config, r.created_at, r.finished_at,
+            d.name AS dataset_name, d.prompt_name,
+            pv_act.version AS active_version
+        FROM eval_runs r
+        JOIN eval_datasets d ON d.id = r.dataset_id
+        LEFT JOIN prompts p ON p.name = d.prompt_name
+        LEFT JOIN active_versions av ON av.prompt_id = p.id
+        LEFT JOIN prompt_versions pv_act ON pv_act.id = av.version_id
+        WHERE r.id = $1
+        """,
+        run_id,
+    )
+    if run_row is None:
+        return None
+    r_data = dict(run_row)
+    cfg = _parse_json_any(r_data.get("config"))
+    if not isinstance(cfg, dict):
+        cfg = {}
+    versions = [int(v) for v in (cfg.get("versions") or [])]
+    models = [str(m) for m in (cfg.get("models") or [])]
+
+    case_rows = await fetch_with_retry(
+        pool,
+        """
+        SELECT id, case_key, variables, input, expected, scorer
+        FROM eval_cases
+        WHERE dataset_id = $1
+        ORDER BY created_at ASC, id ASC
+        """,
+        r_data["dataset_id"],
+    )
+    result_rows = await fetch_with_retry(
+        pool,
+        """
+        SELECT id, case_id, prompt_version, model, output, score, latency_ms, cost_inr, tokens_in, tokens_out, error
+        FROM eval_results
+        WHERE run_id = $1
+        ORDER BY prompt_version ASC, model ASC
+        """,
+        run_id,
+    )
+
+    serialized_results: list[dict[str, Any]] = []
+    by_case_cell: dict[str, dict[str, dict[str, Any]]] = {}
+    for raw_res in result_rows:
+        res = dict(raw_res)
+        item = {
+            "id": str(res["id"]),
+            "case_id": str(res["case_id"]),
+            "prompt_version": int(res["prompt_version"]),
+            "model": str(res["model"]),
+            "output": str(res.get("output") or ""),
+            "score": float(res.get("score") or 0.0),
+            "latency_ms": float(res["latency_ms"]) if res.get("latency_ms") is not None else None,
+            "cost_inr": float(res.get("cost_inr") or 0.0),
+            "tokens_in": int(res.get("tokens_in") or 0),
+            "tokens_out": int(res.get("tokens_out") or 0),
+            "error": res.get("error"),
+        }
+        serialized_results.append(item)
+        cell_key = f"{item['prompt_version']}::{item['model']}"
+        by_case_cell.setdefault(item["case_id"], {})[cell_key] = item
+
+    cases_out: list[dict[str, Any]] = []
+    for raw_c in case_rows:
+        c = dict(raw_c)
+        cid = str(c["id"])
+        cases_out.append(
+            {
+                "id": cid,
+                "case_key": str(c.get("case_key") or cid[:8]),
+                "variables": _parse_json_any(c.get("variables")),
+                "input": str(c.get("input") or ""),
+                "expected": _parse_json_any(c.get("expected")),
+                "scorer": str(c["scorer"]),
+                "cells": by_case_cell.get(cid, {}),
+            }
+        )
+
+    matrix = compute_eval_matrix(versions, models, serialized_results)
+    return {
+        "id": str(r_data["id"]),
+        "dataset_id": str(r_data["dataset_id"]),
+        "dataset_name": str(r_data["dataset_name"]),
+        "prompt_name": str(r_data["prompt_name"]),
+        "active_version": int(r_data["active_version"]) if r_data.get("active_version") is not None else None,
+        "status": str(r_data["status"]),
+        "versions": versions,
+        "models": models,
+        "created_at": r_data["created_at"].isoformat() if isinstance(r_data.get("created_at"), datetime) else r_data.get("created_at"),
+        "finished_at": r_data["finished_at"].isoformat() if isinstance(r_data.get("finished_at"), datetime) else r_data.get("finished_at"),
+        "matrix": matrix,
+        "cases": cases_out,
+        "results": serialized_results,
     }

@@ -578,10 +578,10 @@ async def test_control_prompt_api_ui_and_idempotent_seed(
     # Running seed_prompts twice is idempotent and keeps v1 active
     res1 = await seed_prompts(pool)
     res2 = await seed_prompts(pool)
-    assert res1 == {"refund-agent": 1}
-    assert res2 == {"refund-agent": 1}
-    assert len(pool.prompts) == 1
-    assert len(pool.versions) == 2
+    assert res1 == {"refund-agent": 1, "refund-decision": 1}
+    assert res2 == {"refund-agent": 1, "refund-decision": 1}
+    assert len(pool.prompts) == 2
+    assert len(pool.versions) == 4
 
     redis = PromptRedis()
     _setup_apps(monkeypatch, pool, redis)

@@ -187,6 +187,8 @@ def _tomato_headers(ctx: RequestContext, *, include_cost: bool = False) -> dict[
         headers["X-Tomato-Cache"] = "miss"
     if include_cost:
         headers["X-Tomato-Cost-INR"] = f"{ctx.cost_inr:.6f}"
+        if ctx.total_ms is not None:
+            headers["X-Tomato-Latency-Ms"] = f"{ctx.total_ms:.2f}"
     return headers
 
 

@@ -1,0 +1,183 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  {% if run.status in ["queued", "running"] %}
+  <meta http-equiv="refresh" content="3" />
+  {% endif %}
+  <title>Eval Run {{ run.id[:8] }} — Tomato AI Platform</title>
+  <style>
+    :root {
+      --bg: #f8fafc;
+      --surface: #ffffff;
+      --border: #e2e8f0;
+      --text: #0f172a;
+      --muted: #64748b;
+      --accent: #dc2626;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--text); line-height: 1.5; }
+    header {
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+      padding: 0.9rem 1.5rem;
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.75rem;
+    }
+    header h1 { margin: 0; font-size: 1.15rem; }
+    nav { display: flex; gap: 1rem; align-items: center; }
+    nav a { color: #1d4ed8; font-weight: 600; text-decoration: none; font-size: 0.9rem; }
+    .container { max-width: 1360px; margin: 0 auto; padding: 1.25rem; }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 1rem 1.25rem;
+      margin-bottom: 1.25rem;
+      overflow-x: auto;
+    }
+    .matrix-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+      gap: 0.9rem;
+    }
+    .cell {
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 0.9rem;
+      background: #fafafa;
+    }
+    .cell h3 { margin: 0 0 0.45rem; font-size: 0.95rem; }
+    .metric-row { display: flex; justify-content: space-between; font-size: 0.86rem; padding: 0.15rem 0; }
+    .badge { display: inline-block; padding: 0.14rem 0.55rem; border-radius: 999px; font-size: 0.75rem; font-weight: 700; background: #f1f5f9; }
+    .badge.done { background: #ecfdf5; color: #065f46; }
+    .badge.running, .badge.queued { background: #eff6ff; color: #1d4ed8; }
+    .badge.failed { background: #fef2f2; color: #991b1b; }
+    .badge.pass { background: #ecfdf5; color: #065f46; }
+    .badge.fail { background: #fef2f2; color: #991b1b; }
+    button.btn {
+      padding: 0.45rem 0.8rem; border: 1px solid var(--border); border-radius: 7px; font-size: 0.84rem; font-weight: 600; cursor: pointer; background: #0f172a; color: #fff;
+    }
+    button.btn.ghost { background: #fff; color: var(--muted); }
+    table { width: 100%; border-collapse: collapse; font-size: 0.84rem; }
+    th, td { text-align: left; padding: 0.55rem 0.6rem; border-bottom: 1px solid var(--border); vertical-align: top; }
+    th { font-size: 0.74rem; text-transform: uppercase; color: var(--muted); }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+    .small { font-size: 0.78rem; color: var(--muted); }
+    .flash { padding: 0.7rem 1rem; border-radius: 8px; background: #eff6ff; border: 1px solid #bfdbfe; color: #1e40af; margin-bottom: 1rem; }
+    pre.out { margin: 0.25rem 0 0; white-space: pre-wrap; word-break: break-word; font-size: 0.78rem; max-width: 280px; }
+  </style>
+</head>
+<body>
+  <header>
+    <div style="display:flex;align-items:center;gap:1.5rem;flex-wrap:wrap;">
+      <h1>Eval Run <span class="mono">{{ run.id[:12] }}</span></h1>
+      <nav>
+        <a href="/dashboard">Observability</a>
+        <a href="/prompts">Prompt Registry</a>
+        <a href="/evals">Evals</a>
+      </nav>
+    </div>
+    <form method="post" action="/logout">
+      <button class="btn ghost" type="submit">Sign Out</button>
+    </form>
+  </header>
+
+  <main class="container">
+    {% if flash_msg %}
+    <div class="flash">{{ flash_msg }}</div>
+    {% endif %}
+
+    <section class="card">
+      <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:0.75rem;">
+        <div>
+          <strong>Dataset:</strong> {{ run.dataset_name }} &middot;
+          <strong>Prompt:</strong> <span class="mono">{{ run.prompt_name }}</span>
+          {% if run.active_version %}
+          (active: <span class="badge done">v{{ run.active_version }}</span>)
+          {% endif %}
+        </div>
+        <div>
+          <span class="badge {{ run.status }}">{{ run.status }}</span>
+          {% if run.status in ["queued", "running"] %}
+          <span class="small">Auto-refreshing every 3 s&hellip;</span>
+          {% endif %}
+        </div>
+      </div>
+
+      <div style="display:flex;gap:0.75rem;flex-wrap:wrap;margin-top:0.85rem;">
+        {% for ver in run.versions %}
+        <form method="post" action="/prompts/{{ run.prompt_name | urlencode }}/promote">
+          <input type="hidden" name="version" value="{{ ver }}" />
+          <input type="hidden" name="redirect_to" value="/evals/runs/{{ run.id }}" />
+          <button class="btn" type="submit">Promote this version (v{{ ver }})</button>
+        </form>
+        {% endfor %}
+      </div>
+    </section>
+
+    <section class="card">
+      <h2 style="margin-top:0;">Version &times; Model Matrix</h2>
+      <div class="matrix-grid">
+        {% for cell in run.matrix %}
+        <div class="cell">
+          <h3>v{{ cell.prompt_version }} &times; <span class="mono">{{ cell.model }}</span></h3>
+          <div class="metric-row"><span>Accuracy</span><strong>{{ "%.1f"|format(cell.accuracy_pct) }}%</strong></div>
+          <div class="metric-row"><span>p50 Latency</span><span class="mono">{{ "%.1f"|format(cell.p50_latency_ms) }} ms</span></div>
+          <div class="metric-row"><span>Avg Cost</span><span class="mono">₹{{ "%.6f"|format(cell.avg_cost_inr) }}</span></div>
+          <div class="metric-row"><span>Total Cost</span><span class="mono">₹{{ "%.6f"|format(cell.total_cost_inr) }}</span></div>
+          <div class="metric-row"><span>Cases Done</span><span class="mono">{{ cell.count }} / {{ run.cases | length }}</span></div>
+          {% if cell.error_count %}
+          <div class="metric-row"><span style="color:#991b1b;">Errors</span><strong style="color:#991b1b;">{{ cell.error_count }}</strong></div>
+          {% endif %}
+        </div>
+        {% endfor %}
+      </div>
+    </section>
+
+    <section class="card">
+      <h2 style="margin-top:0;">Per-Case Drill-Down ({{ run.cases | length }} cases)</h2>
+      <table>
+        <thead>
+          <tr>
+            <th>Case</th>
+            <th>Expected</th>
+            {% for cell in run.matrix %}
+            <th>v{{ cell.prompt_version }} &middot; {{ cell.model }}</th>
+            {% endfor %}
+          </tr>
+        </thead>
+        <tbody>
+          {% for c in run.cases %}
+          <tr>
+            <td>
+              <strong>{{ c.case_key }}</strong>
+              <div class="small mono">{{ c.variables }}</div>
+            </td>
+            <td class="mono small">{{ c.scorer }}: {{ c.expected }}</td>
+            {% for cell in run.matrix %}
+            {% set ckey = (cell.prompt_version|string) ~ "::" ~ cell.model %}
+            {% set res = c.cells.get(ckey) %}
+            <td>
+              {% if res %}
+                {% if res.error %}
+                <span class="badge fail">ERR</span>
+                <div class="small">{{ res.error }}</div>
+                {% else %}
+                <span class="badge {{ 'pass' if res.score >= 1.0 else 'fail' }}">{{ "PASS" if res.score >= 1.0 else "FAIL" }}</span>
+                <span class="mono small">{{ "%.0f"|format(res.latency_ms or 0) }}ms &middot; ₹{{ "%.5f"|format(res.cost_inr or 0) }}</span>
+                <pre class="out">{{ res.output }}</pre>
+                {% endif %}
+              {% else %}
+              <span class="small">pending</span>
+              {% endif %}
+            </td>
+            {% endfor %}
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </section>
+  </main>
+</body>
+</html>

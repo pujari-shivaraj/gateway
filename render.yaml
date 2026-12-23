@@ -36,6 +36,10 @@ services:
         sync: false
       - key: GATEWAY_URL
         value: "http://localhost:8000"
+      - key: EVAL_RUNNER_KEY
+        sync: false
+      - key: AGENT_API_KEY
+        sync: false
       - key: MOCK_DELAY_MS
         value: "500"
       - key: PORT
@@ -77,6 +81,10 @@ services:
       - key: ADMIN_TOKEN
         sync: false
       - key: GATEWAY_URL
+        sync: false
+      - key: EVAL_RUNNER_KEY
+        sync: false
+      - key: AGENT_API_KEY
         sync: false
       - key: MOCK_DELAY_MS
         value: "500"

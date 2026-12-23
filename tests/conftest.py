@@ -16,6 +16,8 @@ def _isolate_test_env(monkeypatch: pytest.MonkeyPatch):
         "GEMINI_API_KEY",
         "OPENROUTER_API_KEY",
         "ADMIN_TOKEN",
+        "EVAL_RUNNER_KEY",
+        "AGENT_API_KEY",
     ):
         monkeypatch.setenv(var, "")
     monkeypatch.setenv("EVAL_HOOKS_ENABLED", "false")
