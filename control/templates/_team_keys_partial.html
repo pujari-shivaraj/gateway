@@ -1,0 +1,78 @@
+{% if error_msg %}
+<div class="alert-err" role="alert">{{ error_msg }}</div>
+{% endif %}
+{% if flash_msg %}
+<div class="alert-ok" role="status">{{ flash_msg }}</div>
+{% endif %}
+
+{% if new_raw_key %}
+<div class="flash" role="region" aria-label="Newly issued API key" style="border:2px solid #059669;background:#ecfdf5;color:#065f46;">
+  <div style="font-weight:700;margin-bottom:0.35rem;">API Key Created (copy now — shown once only):</div>
+  <div style="display:flex;flex-wrap:wrap;gap:0.5rem;align-items:center;">
+    <code id="issued-raw-key" class="mono" style="padding:0.35rem 0.6rem;background:#ffffff;border:1px solid #a7f3d0;border-radius:6px;">{{ new_raw_key }}</code>
+    <button type="button" class="outline compact" onclick="copyIssuedKey(this)">Copy Key</button>
+  </div>
+</div>
+{% endif %}
+
+<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:0.5rem;margin-bottom:0.75rem;">
+  <h2 style="margin:0;">API Keys ({{ team['keys'] | length }})</h2>
+  <form
+    class="inline-form"
+    method="post"
+    action="/teams/{{ team.id }}/keys"
+    hx-post="/teams/{{ team.id }}/keys"
+    hx-target="#team-keys-panel"
+    hx-swap="innerHTML"
+  >
+    <button class="compact" type="submit">Issue New Key</button>
+  </form>
+</div>
+
+{% if team['keys'] %}
+<div class="table-wrap">
+  <table>
+    <thead>
+      <tr>
+        <th>Key Prefix</th>
+        <th>Status</th>
+        <th>Created (UTC)</th>
+        <th>Action</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for k in team['keys'] %}
+      <tr>
+        <td class="mono"><strong>{{ k.key_prefix }}&hellip;</strong></td>
+        <td>
+          {% if k.revoked %}
+          <span class="badge failed">revoked</span>
+          {% else %}
+          <span class="badge done">active</span>
+          {% endif %}
+        </td>
+        <td class="mono small">{{ (k.created_at or "")[:19].replace("T", " ") }}</td>
+        <td>
+          {% if not k.revoked %}
+          <form
+            class="inline-form"
+            method="post"
+            action="/teams/{{ team.id }}/keys/{{ k.id }}/revoke"
+            hx-post="/teams/{{ team.id }}/keys/{{ k.id }}/revoke"
+            hx-target="#team-keys-panel"
+            hx-swap="innerHTML"
+          >
+            <button class="outline secondary compact" type="submit" style="border-color:#dc2626;color:#991b1b;">Revoke</button>
+          </form>
+          {% else %}
+          <span class="small muted">Revoked</span>
+          {% endif %}
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% else %}
+<p class="muted">No API keys issued yet for this team.</p>
+{% endif %}

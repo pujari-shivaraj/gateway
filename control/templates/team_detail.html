@@ -1,0 +1,41 @@
+{% extends "base.html" %}
+{% set active_page = "teams" %}
+{% set header_title = "Tomato AI Platform — Team Detail" %}
+
+{% block title %}{{ team.name }} — Team Settings — Tomato AI Platform{% endblock %}
+
+{% block content %}
+<article class="panel" id="team-config-panel">
+  {% include "_team_config_partial.html" %}
+</article>
+
+<article class="panel" id="team-keys-panel">
+  {% set flash_msg = "" %}
+  {% include "_team_keys_partial.html" %}
+</article>
+{% endblock %}
+
+{% block extra_scripts %}
+<script>
+  function copyIssuedKey(btn) {
+    var el = document.getElementById("issued-raw-key");
+    if (!el) return;
+    var text = el.textContent.trim();
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(function () {
+        btn.textContent = "Copied!";
+        setTimeout(function () { btn.textContent = "Copy Key"; }, 2000);
+      });
+    } else {
+      var ta = document.createElement("textarea");
+      ta.value = text;
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand("copy");
+      document.body.removeChild(ta);
+      btn.textContent = "Copied!";
+      setTimeout(function () { btn.textContent = "Copy Key"; }, 2000);
+    }
+  }
+</script>
+{% endblock %}

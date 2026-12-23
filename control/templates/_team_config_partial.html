@@ -1,0 +1,74 @@
+{% if error_msg %}
+<div class="alert-err" role="alert">{{ error_msg }}</div>
+{% endif %}
+{% if flash_msg %}
+<div class="alert-ok" role="status">{{ flash_msg }}</div>
+{% endif %}
+
+<div style="display:flex;justify-content:space-between;align-items:baseline;flex-wrap:wrap;gap:0.5rem;margin-bottom:0.75rem;">
+  <div>
+    <h2 style="margin:0;">{{ team.name }} — Policy, Limits &amp; Budgets</h2>
+    <div class="small muted mono">Team ID: {{ team.id }}</div>
+  </div>
+  <a href="/teams">&larr; Back to Teams</a>
+</div>
+
+<div class="grid" style="margin-bottom:1rem;">
+  <div>
+    <div class="small mono"><strong>INR Spend:</strong> ₹{{ "%.2f"|format(team.spend_inr) }} / ₹{{ "%.2f"|format(team.budget_inr) }} ({{ "%.1f"|format(team.spend_inr_pct) }}%)</div>
+    <progress value="{{ team.spend_inr }}" max="{{ team.budget_inr if team.budget_inr > 0 else 1 }}"></progress>
+  </div>
+  <div>
+    <div class="small mono"><strong>Token Spend:</strong> {{ "{:,}".format(team.spend_tokens) }} / {{ "{:,}".format(team.budget_tokens) }} ({{ "%.1f"|format(team.spend_tokens_pct) }}%)</div>
+    <progress value="{{ team.spend_tokens }}" max="{{ team.budget_tokens if team.budget_tokens > 0 else 1 }}"></progress>
+  </div>
+</div>
+
+<form
+  method="post"
+  action="/teams/{{ team.id }}/update"
+  hx-post="/teams/{{ team.id }}/update"
+  hx-target="#team-config-panel"
+  hx-swap="innerHTML"
+>
+  <div class="grid">
+    <label>
+      Routing Policy
+      <select name="policy">
+        {% for pol in policies %}
+        <option value="{{ pol }}" {% if team.policy == pol %}selected{% endif %}>{{ pol }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    <label>
+      RPM Limit
+      <input type="number" name="rpm" value="{{ team.rpm }}" min="1" required />
+    </label>
+    <label>
+      Monthly Budget (INR)
+      <input type="number" name="budget_inr" value="{{ team.budget_inr }}" min="0" step="0.01" required />
+    </label>
+  </div>
+
+  <div class="grid">
+    <label>
+      Monthly Token Budget
+      <input type="number" name="budget_tokens" value="{{ team.budget_tokens }}" min="0" required />
+    </label>
+    <label>
+      Cache Threshold (0–1)
+      <input type="number" name="cache_threshold" value="{{ team.cache_threshold }}" min="0" max="1" step="0.01" required />
+    </label>
+    <label>
+      Cache TTL (seconds)
+      <input type="number" name="cache_ttl_s" value="{{ team.cache_ttl_s }}" min="0" required />
+    </label>
+  </div>
+
+  <label>
+    Blocked Topics (comma-separated)
+    <input type="text" name="blocked_topics" value="{{ team.blocked_topics | join(', ') }}" placeholder="politics, crypto" />
+  </label>
+
+  <button class="compact" type="submit" style="background:var(--tomato-accent);border-color:var(--tomato-accent);">Save Team Settings</button>
+</form>

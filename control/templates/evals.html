@@ -1,184 +1,127 @@
-<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Tomato AI Platform — Evals</title>
-  <style>
-    :root {
-      --bg: #f8fafc;
-      --surface: #ffffff;
-      --border: #e2e8f0;
-      --text: #0f172a;
-      --muted: #64748b;
-      --accent: #dc2626;
-    }
-    * { box-sizing: border-box; }
-    body { margin: 0; font-family: system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--text); line-height: 1.5; }
-    header {
-      background: var(--surface);
-      border-bottom: 1px solid var(--border);
-      padding: 0.9rem 1.5rem;
-      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.75rem;
-    }
-    header h1 { margin: 0; font-size: 1.2rem; }
-    nav { display: flex; gap: 1rem; align-items: center; }
-    nav a { color: #1d4ed8; font-weight: 600; text-decoration: none; font-size: 0.9rem; }
-    nav a.active-nav { color: var(--accent); }
-    .container { max-width: 1280px; margin: 0 auto; padding: 1.25rem; }
-    .card {
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      padding: 1rem 1.25rem;
-      margin-bottom: 1.25rem;
-      overflow-x: auto;
-    }
-    h2 { margin-top: 0; font-size: 1.05rem; }
-    table { width: 100%; border-collapse: collapse; font-size: 0.88rem; }
-    th, td { text-align: left; padding: 0.55rem 0.6rem; border-bottom: 1px solid var(--border); }
-    th { font-size: 0.75rem; text-transform: uppercase; color: var(--muted); }
-    .grid-form {
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
-      gap: 0.85rem;
-      align-items: end;
-    }
-    label { display: block; font-size: 0.78rem; font-weight: 600; color: var(--muted); margin-bottom: 0.3rem; text-transform: uppercase; }
-    select, button.btn {
-      width: 100%; padding: 0.5rem 0.65rem; border: 1px solid var(--border); border-radius: 7px; font-size: 0.9rem; background: #fff;
-    }
-    button.btn.primary { background: var(--accent); color: #fff; border-color: var(--accent); font-weight: 600; cursor: pointer; }
-    button.btn.ghost { width: auto; color: var(--muted); cursor: pointer; }
-    .checks { display: flex; gap: 0.9rem; align-items: center; padding: 0.35rem 0; }
-    .checks label { display: flex; align-items: center; gap: 0.3rem; text-transform: none; font-size: 0.9rem; color: var(--text); margin: 0; }
-    .badge { display: inline-block; padding: 0.14rem 0.55rem; border-radius: 999px; font-size: 0.75rem; font-weight: 700; background: #f1f5f9; }
-    .badge.done { background: #ecfdf5; color: #065f46; }
-    .badge.running, .badge.queued { background: #eff6ff; color: #1d4ed8; }
-    .badge.failed { background: #fef2f2; color: #991b1b; }
-    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
-    .flash { padding: 0.7rem 1rem; border-radius: 8px; background: #fef2f2; border: 1px solid #fecaca; color: #991b1b; margin-bottom: 1rem; }
-  </style>
-</head>
-<body>
-  <header>
-    <div style="display:flex;align-items:center;gap:1.5rem;flex-wrap:wrap;">
-      <h1>Tomato AI Platform &mdash; Prompt Evals</h1>
-      <nav>
-        <a href="/agent">Refund Agent</a>
-        <a href="/dashboard">Observability</a>
-        <a href="/prompts">Prompt Registry</a>
-        <a href="/evals" class="active-nav">Evals</a>
-      </nav>
+{% extends "base.html" %}
+{% set active_page = "evals" %}
+{% set header_title = "Tomato AI Platform — Prompt Evals" %}
+
+{% block title %}Tomato AI Platform — Evals{% endblock %}
+
+{% block extra_head %}
+<style>
+  .grid-form {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+    gap: 0.85rem;
+    align-items: end;
+  }
+  .checks { display: flex; gap: 0.9rem; align-items: center; padding: 0.35rem 0; }
+  .checks label { display: flex; align-items: center; gap: 0.3rem; font-size: 0.9rem; margin: 0; }
+</style>
+{% endblock %}
+
+{% block content %}
+{% if flash_msg %}
+<div class="alert-err">{{ flash_msg }}</div>
+{% endif %}
+
+<article class="panel">
+  <h2>New Run (Version &times; 2 Models)</h2>
+  {% if datasets %}
+  <form method="post" action="/evals/runs" class="grid-form">
+    <div>
+      <label for="dataset_id">Dataset</label>
+      <select id="dataset_id" name="dataset_id" required>
+        {% for ds in datasets %}
+        <option value="{{ ds.id }}">{{ ds.name }} (prompt: {{ ds.prompt_name }}, {{ ds.case_count }} cases)</option>
+        {% endfor %}
+      </select>
     </div>
-    <form method="post" action="/logout">
-      <button class="btn ghost" type="submit">Sign Out</button>
-    </form>
-  </header>
 
-  <main class="container">
-    {% if flash_msg %}
-    <div class="flash">{{ flash_msg }}</div>
-    {% endif %}
+    <div>
+      <label>Prompt Versions</label>
+      <div class="checks">
+        {% set all_vers = datasets[0].available_versions if datasets and datasets[0].available_versions else [1, 2] %}
+        {% for v in all_vers %}
+        <label><input type="checkbox" name="versions" value="{{ v }}" checked /> v{{ v }}</label>
+        {% endfor %}
+      </div>
+    </div>
 
-    <section class="card">
-      <h2>New Run (Version &times; 2 Models)</h2>
-      {% if datasets %}
-      <form method="post" action="/evals/runs" class="grid-form">
-        <div>
-          <label for="dataset_id">Dataset</label>
-          <select id="dataset_id" name="dataset_id" required>
-            {% for ds in datasets %}
-            <option value="{{ ds.id }}">{{ ds.name }} (prompt: {{ ds.prompt_name }}, {{ ds.case_count }} cases)</option>
-            {% endfor %}
-          </select>
-        </div>
+    <div>
+      <label for="model_1">Model A</label>
+      <select id="model_1" name="model_1" required>
+        {% for m in models %}
+        <option value="{{ m }}" {% if loop.index == 1 %}selected{% endif %}>{{ m }}</option>
+        {% endfor %}
+      </select>
+    </div>
 
-        <div>
-          <label>Prompt Versions</label>
-          <div class="checks">
-            {% set all_vers = datasets[0].available_versions if datasets and datasets[0].available_versions else [1, 2] %}
-            {% for v in all_vers %}
-            <label><input type="checkbox" name="versions" value="{{ v }}" checked /> v{{ v }}</label>
-            {% endfor %}
-          </div>
-        </div>
+    <div>
+      <label for="model_2">Model B</label>
+      <select id="model_2" name="model_2" required>
+        {% for m in models %}
+        <option value="{{ m }}" {% if (models | length >= 3 and loop.index == 3) or (models | length == 2 and loop.index == 2) %}selected{% endif %}>{{ m }}</option>
+        {% endfor %}
+      </select>
+    </div>
 
-        <div>
-          <label for="model_1">Model A</label>
-          <select id="model_1" name="model_1" required>
-            {% for m in models %}
-            <option value="{{ m }}" {% if loop.index == 1 %}selected{% endif %}>{{ m }}</option>
-            {% endfor %}
-          </select>
-        </div>
+    <div>
+      <button class="compact" type="submit" style="background:var(--tomato-accent);border-color:var(--tomato-accent);">Queue Eval Run</button>
+    </div>
+  </form>
+  {% else %}
+  <p>No eval datasets seeded yet. Run <code>python scripts/seed.py</code>.</p>
+  {% endif %}
+</article>
 
-        <div>
-          <label for="model_2">Model B</label>
-          <select id="model_2" name="model_2" required>
-            {% for m in models %}
-            <option value="{{ m }}" {% if (models | length >= 3 and loop.index == 3) or (models | length == 2 and loop.index == 2) %}selected{% endif %}>{{ m }}</option>
-            {% endfor %}
-          </select>
-        </div>
+<article class="panel">
+  <h2>Eval Datasets ({{ datasets | length }})</h2>
+  {% if datasets %}
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr><th>Name</th><th>Prompt</th><th>Cases</th><th>Available Versions</th></tr>
+      </thead>
+      <tbody>
+        {% for ds in datasets %}
+        <tr>
+          <td><strong>{{ ds.name }}</strong></td>
+          <td class="mono">{{ ds.prompt_name }}</td>
+          <td class="mono">{{ ds.case_count }}</td>
+          <td class="mono">{% for v in ds.available_versions %}v{{ v }}{% if not loop.last %}, {% endif %}{% endfor %}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p>No datasets found.</p>
+  {% endif %}
+</article>
 
-        <div>
-          <button class="btn primary" type="submit">Queue Eval Run</button>
-        </div>
-      </form>
-      {% else %}
-      <p>No eval datasets seeded yet. Run <code>python scripts/seed.py</code>.</p>
-      {% endif %}
-    </section>
-
-    <section class="card">
-      <h2>Eval Datasets ({{ datasets | length }})</h2>
-      {% if datasets %}
-      <table>
-        <thead>
-          <tr><th>Name</th><th>Prompt</th><th>Cases</th><th>Available Versions</th></tr>
-        </thead>
-        <tbody>
-          {% for ds in datasets %}
-          <tr>
-            <td><strong>{{ ds.name }}</strong></td>
-            <td class="mono">{{ ds.prompt_name }}</td>
-            <td class="mono">{{ ds.case_count }}</td>
-            <td class="mono">{% for v in ds.available_versions %}v{{ v }}{% if not loop.last %}, {% endif %}{% endfor %}</td>
-          </tr>
-          {% endfor %}
-        </tbody>
-      </table>
-      {% else %}
-      <p>No datasets found.</p>
-      {% endif %}
-    </section>
-
-    <section class="card">
-      <h2>Recent Runs ({{ runs | length }})</h2>
-      {% if runs %}
-      <table>
-        <thead>
-          <tr><th>Run ID</th><th>Dataset</th><th>Prompt</th><th>Status</th><th>Matrix</th><th>Results</th><th>Created (UTC)</th></tr>
-        </thead>
-        <tbody>
-          {% for r in runs %}
-          <tr>
-            <td class="mono"><a href="/evals/runs/{{ r.id }}">{{ r.id[:12] }}&hellip;</a></td>
-            <td>{{ r.dataset_name }}</td>
-            <td class="mono">{{ r.prompt_name }}</td>
-            <td><span class="badge {{ r.status }}">{{ r.status }}</span></td>
-            <td class="mono">{{ r.versions | join(",") }} &times; {{ r.models | join(" vs ") }}</td>
-            <td class="mono">{{ r.result_count }}</td>
-            <td class="mono">{{ (r.created_at or "")[:19].replace("T", " ") }}</td>
-          </tr>
-          {% endfor %}
-        </tbody>
-      </table>
-      {% else %}
-      <p>No eval runs queued yet.</p>
-      {% endif %}
-    </section>
-  </main>
-</body>
-</html>
+<article class="panel">
+  <h2>Recent Runs ({{ runs | length }})</h2>
+  {% if runs %}
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr><th>Run ID</th><th>Dataset</th><th>Prompt</th><th>Status</th><th>Matrix</th><th>Results</th><th>Created (UTC)</th></tr>
+      </thead>
+      <tbody>
+        {% for r in runs %}
+        <tr>
+          <td class="mono"><a href="/evals/runs/{{ r.id }}">{{ r.id[:12] }}&hellip;</a></td>
+          <td>{{ r.dataset_name }}</td>
+          <td class="mono">{{ r.prompt_name }}</td>
+          <td><span class="badge {{ r.status }}">{{ r.status }}</span></td>
+          <td class="mono">{{ r.versions | join(",") }} &times; {{ r.models | join(" vs ") }}</td>
+          <td class="mono">{{ r.result_count }}</td>
+          <td class="mono">{{ (r.created_at or "")[:19].replace("T", " ") }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p>No eval runs queued yet.</p>
+  {% endif %}
+</article>
+{% endblock %}

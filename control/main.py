@@ -7,6 +7,7 @@ import logging
 from pathlib import Path
 import secrets
 import time
+from typing import Literal
 from urllib.parse import parse_qs, quote_plus
 from uuid import UUID
 
@@ -37,19 +38,25 @@ from control.auth import (
 from control.evals import run_eval_loop
 from control.queries import (
     DuplicatePromptError,
+    VALID_TEAM_POLICIES,
     add_prompt_version,
     create_eval_run,
     create_prompt_record,
+    create_team_record,
     fetch_active_key_hashes_for_team,
     fetch_dashboard_data,
     fetch_eval_run_detail,
     fetch_session_traces,
+    fetch_team_detail,
     fetch_trace_detail,
+    issue_team_api_key,
     list_eval_datasets_and_runs,
     list_prompts_with_versions,
+    list_teams_with_usage,
     normalize_window,
     promote_prompt_version,
-    update_team_cache_settings,
+    revoke_team_api_key,
+    update_team_settings,
 )
 from shared.catalog import build_catalog
 from shared.config import get_settings
@@ -86,9 +93,27 @@ async def _on_control_shutdown(app: FastAPI) -> None:
     await close_agent_clients()
 
 
-class TeamCachePatchRequest(BaseModel):
+class TeamCreateRequest(BaseModel):
+    """Validated payload for POST /api/teams."""
+
+    name: str = Field(min_length=1, max_length=120)
+    policy: Literal["cheapest", "fastest", "best_quality"] = "cheapest"
+    rpm: int = Field(default=60, ge=1, le=100000)
+    budget_inr: float = Field(default=1000.0, ge=0.0)
+    budget_tokens: int = Field(default=2_000_000, ge=0)
+    blocked_topics: list[str] = Field(default_factory=list)
+    cache_threshold: float = Field(default=0.95, ge=0.0, le=1.0)
+    cache_ttl_s: int = Field(default=3600, ge=0)
+
+
+class TeamPatchRequest(BaseModel):
     """Validated payload for PATCH /api/teams/{id}."""
 
+    policy: Literal["cheapest", "fastest", "best_quality"] | None = None
+    rpm: int | None = Field(default=None, ge=1, le=100000)
+    budget_inr: float | None = Field(default=None, ge=0.0)
+    budget_tokens: int | None = Field(default=None, ge=0)
+    blocked_topics: list[str] | None = None
     cache_threshold: float | None = Field(default=None, ge=0.0, le=1.0)
     cache_ttl_s: int | None = Field(default=None, ge=0)
 
@@ -383,9 +408,203 @@ async def api_trace_detail(request: Request, request_id: str) -> Response:
     return JSONResponse(status_code=200, content=trace)
 
 
+async def _invalidate_team_auth_cache(
+    request: Request,
+    pool,
+    team_uuid: UUID,
+    *,
+    extra_key_hashes: list[str] | None = None,
+) -> int:
+    """Delete every auth:key:<hash> entry for team_uuid in Redis using one pipeline."""
+    redis_client = getattr(request.app.state, "redis", None)
+    if redis_client is None:
+        return 0
+    try:
+        key_hashes = set(await fetch_active_key_hashes_for_team(pool, team_uuid))
+        for kh in extra_key_hashes or []:
+            if kh:
+                key_hashes.add(kh)
+        if not key_hashes:
+            return 0
+        async with redis_client.pipeline(transaction=False) as pipe:
+            for kh in sorted(key_hashes):
+                pipe.delete(f"auth:key:{kh}")
+            await pipe.execute()
+        return len(key_hashes)
+    except (RedisError, OSError, TimeoutError) as exc:
+        logger.warning("Redis auth invalidation skipped for team=%s: %s", team_uuid, type(exc).__name__)
+        return 0
+
+
+def _is_htmx_request(request: Request) -> bool:
+    return (request.headers.get("hx-request") or "").strip().lower() == "true"
+
+
+def _unauthorized_admin_ui(request: Request) -> Response:
+    if _is_htmx_request(request):
+        return Response(status_code=401, headers={"HX-Redirect": "/login"})
+    return RedirectResponse(url="/login", status_code=303)
+
+
+def _parse_topics_csv(raw: str) -> list[str]:
+    return [tok.strip() for tok in raw.split(",") if tok.strip()]
+
+
+def _validate_team_form(
+    parsed: dict[str, list[str]],
+    *,
+    require_name: bool,
+) -> tuple[dict | None, str | None]:
+    """Validate HTML/HTMX team form values and return (clean_fields, error_message)."""
+    name = (parsed.get("name") or [""])[0].strip()
+    if require_name and not name:
+        return None, "Team name is required."
+    if name and len(name) > 120:
+        return None, "Team name must be 120 characters or fewer."
+
+    policy = (parsed.get("policy") or ["cheapest"])[0].strip()
+    if policy not in VALID_TEAM_POLICIES:
+        return None, f"Policy must be one of {', '.join(VALID_TEAM_POLICIES)}."
+
+    try:
+        rpm = int((parsed.get("rpm") or ["60"])[0].strip())
+        if rpm < 1 or rpm > 100000:
+            raise ValueError
+    except ValueError:
+        return None, "RPM limit must be a whole number between 1 and 100000."
+
+    try:
+        budget_inr = float((parsed.get("budget_inr") or ["1000"])[0].strip())
+        if budget_inr < 0:
+            raise ValueError
+    except ValueError:
+        return None, "Monthly INR budget must be a non-negative number."
+
+    try:
+        budget_tokens = int((parsed.get("budget_tokens") or ["2000000"])[0].strip())
+        if budget_tokens < 0:
+            raise ValueError
+    except ValueError:
+        return None, "Monthly token budget must be a non-negative whole number."
+
+    try:
+        cache_threshold = float((parsed.get("cache_threshold") or ["0.95"])[0].strip())
+        if not (0.0 <= cache_threshold <= 1.0):
+            raise ValueError
+    except ValueError:
+        return None, "Cache threshold must be between 0.0 and 1.0."
+
+    try:
+        cache_ttl_s = int((parsed.get("cache_ttl_s") or ["3600"])[0].strip())
+        if cache_ttl_s < 0:
+            raise ValueError
+    except ValueError:
+        return None, "Cache TTL (seconds) must be a non-negative whole number."
+
+    topics_raw = (parsed.get("blocked_topics") or [""])[0]
+    blocked_topics = _parse_topics_csv(topics_raw)
+
+    fields = {
+        "name": name,
+        "policy": policy,
+        "rpm": rpm,
+        "budget_inr": round(budget_inr, 2),
+        "budget_tokens": budget_tokens,
+        "blocked_topics": blocked_topics,
+        "cache_threshold": round(cache_threshold, 4),
+        "cache_ttl_s": cache_ttl_s,
+    }
+    return fields, None
+
+
+@app.get("/api/teams")
+async def api_list_teams(request: Request) -> Response:
+    """List teams with current monthly INR/token spend and key counts (Bearer ADMIN_TOKEN or cookie)."""
+    if not is_admin_authenticated(request):
+        return unauthorized_json_response()
+
+    pool = await _get_db_pool(request)
+    redis_client = getattr(request.app.state, "redis", None)
+    teams = await list_teams_with_usage(pool, redis_client=redis_client)
+    return JSONResponse(status_code=200, content={"teams": teams})
+
+
+@app.post("/api/teams")
+async def api_create_team(request: Request) -> Response:
+    """Create a new team with routing policy, RPM, budgets, guardrails, and cache settings."""
+    if not is_admin_authenticated(request):
+        return unauthorized_json_response()
+
+    try:
+        raw_body = await request.json()
+        payload = TeamCreateRequest.model_validate(raw_body)
+    except (ValueError, ValidationError) as exc:
+        return JSONResponse(
+            status_code=422,
+            content={
+                "error": {
+                    "message": f"Invalid team payload: {exc}",
+                    "type": "invalid_request_error",
+                    "code": "invalid_request",
+                }
+            },
+        )
+
+    pool = await _get_db_pool(request)
+    created = await create_team_record(
+        pool,
+        name=payload.name,
+        policy=payload.policy,
+        rpm=payload.rpm,
+        budget_inr=payload.budget_inr,
+        budget_tokens=payload.budget_tokens,
+        blocked_topics=payload.blocked_topics,
+        cache_threshold=payload.cache_threshold,
+        cache_ttl_s=payload.cache_ttl_s,
+    )
+    return JSONResponse(status_code=201, content=created)
+
+
+@app.get("/api/teams/{team_id}")
+async def api_get_team(request: Request, team_id: str) -> Response:
+    """Return one team's config, monthly usage, and key metadata by prefix."""
+    if not is_admin_authenticated(request):
+        return unauthorized_json_response()
+
+    try:
+        team_uuid = UUID(team_id)
+    except ValueError:
+        return JSONResponse(
+            status_code=422,
+            content={
+                "error": {
+                    "message": f"Invalid team UUID '{team_id}'.",
+                    "type": "invalid_request_error",
+                    "code": "invalid_request",
+                }
+            },
+        )
+
+    pool = await _get_db_pool(request)
+    redis_client = getattr(request.app.state, "redis", None)
+    detail = await fetch_team_detail(pool, team_uuid, redis_client=redis_client)
+    if detail is None:
+        return JSONResponse(
+            status_code=404,
+            content={
+                "error": {
+                    "message": f"Team '{team_id}' not found.",
+                    "type": "not_found_error",
+                    "code": "team_not_found",
+                }
+            },
+        )
+    return JSONResponse(status_code=200, content=detail)
+
+
 @app.patch("/api/teams/{team_id}")
 async def api_patch_team(request: Request, team_id: str) -> Response:
-    """Update team cache_threshold / cache_ttl_s (Bearer ADMIN_TOKEN or cookie) and bust Redis auth cache."""
+    """Update team policy/budgets/RPM/topics/cache (Bearer ADMIN_TOKEN or cookie) and bust Redis cache."""
     if not is_admin_authenticated(request):
         return unauthorized_json_response()
 
@@ -405,7 +624,7 @@ async def api_patch_team(request: Request, team_id: str) -> Response:
 
     try:
         raw_body = await request.json()
-        patch = TeamCachePatchRequest.model_validate(raw_body)
+        patch = TeamPatchRequest.model_validate(raw_body)
     except (ValueError, ValidationError) as exc:
         return JSONResponse(
             status_code=422,
@@ -418,12 +637,23 @@ async def api_patch_team(request: Request, team_id: str) -> Response:
             },
         )
 
-    if patch.cache_threshold is None and patch.cache_ttl_s is None:
+    if all(
+        v is None
+        for v in (
+            patch.policy,
+            patch.rpm,
+            patch.budget_inr,
+            patch.budget_tokens,
+            patch.blocked_topics,
+            patch.cache_threshold,
+            patch.cache_ttl_s,
+        )
+    ):
         return JSONResponse(
             status_code=422,
             content={
                 "error": {
-                    "message": "Provide cache_threshold and/or cache_ttl_s.",
+                    "message": "Provide at least one team field to update.",
                     "type": "invalid_request_error",
                     "code": "invalid_request",
                 }
@@ -431,9 +661,14 @@ async def api_patch_team(request: Request, team_id: str) -> Response:
         )
 
     pool = await _get_db_pool(request)
-    updated = await update_team_cache_settings(
+    updated = await update_team_settings(
         pool,
         team_uuid,
+        policy=patch.policy,
+        rpm=patch.rpm,
+        budget_inr=patch.budget_inr,
+        budget_tokens=patch.budget_tokens,
+        blocked_topics=patch.blocked_topics,
         cache_threshold=patch.cache_threshold,
         cache_ttl_s=patch.cache_ttl_s,
     )
@@ -449,19 +684,327 @@ async def api_patch_team(request: Request, team_id: str) -> Response:
             },
         )
 
-    redis_client = getattr(request.app.state, "redis", None)
-    if redis_client is not None:
-        try:
-            key_hashes = await fetch_active_key_hashes_for_team(pool, team_uuid)
-            if key_hashes:
-                async with redis_client.pipeline(transaction=False) as pipe:
-                    for kh in key_hashes:
-                        pipe.delete(f"auth:key:{kh}")
-                    await pipe.execute()
-        except (RedisError, OSError, TimeoutError) as exc:
-            logger.warning("Redis auth invalidation skipped for team=%s: %s", team_id, type(exc).__name__)
-
+    await _invalidate_team_auth_cache(request, pool, team_uuid)
     return JSONResponse(status_code=200, content=updated)
+
+
+@app.post("/api/teams/{team_id}/keys")
+async def api_issue_team_key(request: Request, team_id: str) -> Response:
+    """Issue one new tmt_ API key for team_id (raw key returned once) and clear team Redis cache."""
+    if not is_admin_authenticated(request):
+        return unauthorized_json_response()
+
+    try:
+        team_uuid = UUID(team_id)
+    except ValueError:
+        return JSONResponse(
+            status_code=422,
+            content={
+                "error": {
+                    "message": f"Invalid team UUID '{team_id}'.",
+                    "type": "invalid_request_error",
+                    "code": "invalid_request",
+                }
+            },
+        )
+
+    pool = await _get_db_pool(request)
+    issued = await issue_team_api_key(pool, team_uuid)
+    if issued is None:
+        return JSONResponse(
+            status_code=404,
+            content={
+                "error": {
+                    "message": f"Team '{team_id}' not found.",
+                    "type": "not_found_error",
+                    "code": "team_not_found",
+                }
+            },
+        )
+
+    await _invalidate_team_auth_cache(request, pool, team_uuid)
+    return JSONResponse(status_code=201, content={"key": issued})
+
+
+@app.post("/api/teams/{team_id}/keys/{key_id}/revoke")
+async def api_revoke_team_key(request: Request, team_id: str, key_id: str) -> Response:
+    """Revoke an API key and delete the team's cached config/keys in Redis."""
+    if not is_admin_authenticated(request):
+        return unauthorized_json_response()
+
+    try:
+        team_uuid = UUID(team_id)
+        key_uuid = UUID(key_id)
+    except ValueError:
+        return JSONResponse(
+            status_code=422,
+            content={
+                "error": {
+                    "message": "Invalid team or key UUID.",
+                    "type": "invalid_request_error",
+                    "code": "invalid_request",
+                }
+            },
+        )
+
+    pool = await _get_db_pool(request)
+    res = await revoke_team_api_key(pool, team_uuid, key_uuid)
+    if res is None:
+        return JSONResponse(
+            status_code=404,
+            content={
+                "error": {
+                    "message": f"API key '{key_id}' for team '{team_id}' not found.",
+                    "type": "not_found_error",
+                    "code": "api_key_not_found",
+                }
+            },
+        )
+
+    revoked_key, revoked_hash = res
+    await _invalidate_team_auth_cache(request, pool, team_uuid, extra_key_hashes=[revoked_hash])
+    return JSONResponse(status_code=200, content={"key": revoked_key})
+
+
+@app.get("/teams", response_class=HTMLResponse)
+async def teams_page(request: Request, msg: str = "") -> Response:
+    """Admin UI listing teams (monthly spend vs budget progress bars, RPM) and Create Team form."""
+    if not is_admin_authenticated(request):
+        return RedirectResponse(url="/login", status_code=303)
+
+    pool = await _get_db_pool(request)
+    redis_client = getattr(request.app.state, "redis", None)
+    teams = await list_teams_with_usage(pool, redis_client=redis_client)
+    return templates.TemplateResponse(
+        request=request,
+        name="teams.html",
+        context={
+            "teams": teams,
+            "policies": VALID_TEAM_POLICIES,
+            "flash_msg": msg,
+            "error_msg": None,
+        },
+    )
+
+
+@app.post("/teams", response_class=HTMLResponse)
+async def teams_create_form(request: Request) -> Response:
+    """Create a team from /teams HTMX/HTML form with server-side validation."""
+    if not is_admin_authenticated(request):
+        return _unauthorized_admin_ui(request)
+
+    raw_bytes = await request.body()
+    parsed = parse_qs(raw_bytes.decode("utf-8", errors="replace"), keep_blank_values=True)
+    fields, err = _validate_team_form(parsed, require_name=True)
+    pool = await _get_db_pool(request)
+    redis_client = getattr(request.app.state, "redis", None)
+
+    if err is not None or fields is None:
+        teams = await list_teams_with_usage(pool, redis_client=redis_client)
+        tpl = "_teams_list_partial.html" if _is_htmx_request(request) else "teams.html"
+        return templates.TemplateResponse(
+            request=request,
+            name=tpl,
+            context={
+                "teams": teams,
+                "policies": VALID_TEAM_POLICIES,
+                "flash_msg": "",
+                "error_msg": err or "Invalid team input.",
+            },
+            status_code=422,
+        )
+
+    created = await create_team_record(pool, **fields)
+    if _is_htmx_request(request):
+        teams = await list_teams_with_usage(pool, redis_client=redis_client)
+        return templates.TemplateResponse(
+            request=request,
+            name="_teams_list_partial.html",
+            context={
+                "teams": teams,
+                "flash_msg": f"Created team '{created['name']}'. Open it to issue an API key.",
+                "error_msg": None,
+            },
+            status_code=200,
+        )
+    return RedirectResponse(url=f"/teams/{created['id']}", status_code=303)
+
+
+@app.get("/teams/{team_id}", response_class=HTMLResponse)
+async def team_detail_page(request: Request, team_id: str, msg: str = "") -> Response:
+    """Admin UI to edit a team's policy/budgets/RPM/topics/cache and manage API keys."""
+    if not is_admin_authenticated(request):
+        return RedirectResponse(url="/login", status_code=303)
+
+    try:
+        team_uuid = UUID(team_id)
+    except ValueError:
+        safe_id = html.escape(team_id)
+        return HTMLResponse(content=f"<h1>400</h1><p>Invalid team UUID <code>{safe_id}</code>.</p>", status_code=400)
+
+    pool = await _get_db_pool(request)
+    redis_client = getattr(request.app.state, "redis", None)
+    team = await fetch_team_detail(pool, team_uuid, redis_client=redis_client)
+    if team is None:
+        safe_id = html.escape(team_id)
+        return HTMLResponse(
+            content=f"<h1>404</h1><p>Team <code>{safe_id}</code> not found.</p><p><a href='/teams'>Back</a></p>",
+            status_code=404,
+        )
+
+    return templates.TemplateResponse(
+        request=request,
+        name="team_detail.html",
+        context={
+            "team": team,
+            "policies": VALID_TEAM_POLICIES,
+            "flash_msg": msg,
+            "error_msg": None,
+            "new_raw_key": None,
+        },
+    )
+
+
+@app.post("/teams/{team_id}/update", response_class=HTMLResponse)
+async def team_update_form(request: Request, team_id: str) -> Response:
+    """Edit team policy, RPM, INR/token budgets, blocked topics, and cache config via HTMX/HTML."""
+    if not is_admin_authenticated(request):
+        return _unauthorized_admin_ui(request)
+
+    try:
+        team_uuid = UUID(team_id)
+    except ValueError:
+        return HTMLResponse(content="Invalid team UUID.", status_code=422)
+
+    raw_bytes = await request.body()
+    parsed = parse_qs(raw_bytes.decode("utf-8", errors="replace"), keep_blank_values=True)
+    fields, err = _validate_team_form(parsed, require_name=False)
+    pool = await _get_db_pool(request)
+    redis_client = getattr(request.app.state, "redis", None)
+
+    if err is not None or fields is None:
+        team = await fetch_team_detail(pool, team_uuid, redis_client=redis_client)
+        if team is None:
+            return HTMLResponse(content="Team not found.", status_code=404)
+        tpl = "_team_config_partial.html" if _is_htmx_request(request) else "team_detail.html"
+        return templates.TemplateResponse(
+            request=request,
+            name=tpl,
+            context={
+                "team": team,
+                "policies": VALID_TEAM_POLICIES,
+                "flash_msg": "",
+                "error_msg": err or "Invalid settings.",
+                "new_raw_key": None,
+            },
+            status_code=422,
+        )
+
+    updated = await update_team_settings(
+        pool,
+        team_uuid,
+        policy=fields["policy"],
+        rpm=fields["rpm"],
+        budget_inr=fields["budget_inr"],
+        budget_tokens=fields["budget_tokens"],
+        blocked_topics=fields["blocked_topics"],
+        cache_threshold=fields["cache_threshold"],
+        cache_ttl_s=fields["cache_ttl_s"],
+    )
+    if updated is None:
+        return HTMLResponse(content="Team not found.", status_code=404)
+
+    await _invalidate_team_auth_cache(request, pool, team_uuid)
+    team = await fetch_team_detail(pool, team_uuid, redis_client=redis_client)
+    msg_text = "Settings saved and Redis auth cache cleared (gateway picks up changes within 30 s)."
+
+    if _is_htmx_request(request):
+        return templates.TemplateResponse(
+            request=request,
+            name="_team_config_partial.html",
+            context={
+                "team": team,
+                "policies": VALID_TEAM_POLICIES,
+                "flash_msg": msg_text,
+                "error_msg": None,
+            },
+            status_code=200,
+        )
+    return RedirectResponse(url=f"/teams/{team_id}?msg={quote_plus(msg_text)}", status_code=303)
+
+
+@app.post("/teams/{team_id}/keys", response_class=HTMLResponse)
+async def team_issue_key_form(request: Request, team_id: str) -> Response:
+    """Issue a new API key from /teams/{id} via HTMX, showing raw key once with copy button."""
+    if not is_admin_authenticated(request):
+        return _unauthorized_admin_ui(request)
+
+    try:
+        team_uuid = UUID(team_id)
+    except ValueError:
+        return HTMLResponse(content="Invalid team UUID.", status_code=422)
+
+    pool = await _get_db_pool(request)
+    redis_client = getattr(request.app.state, "redis", None)
+    issued = await issue_team_api_key(pool, team_uuid)
+    if issued is None:
+        return HTMLResponse(content="Team not found.", status_code=404)
+
+    await _invalidate_team_auth_cache(request, pool, team_uuid)
+    team = await fetch_team_detail(pool, team_uuid, redis_client=redis_client)
+    msg_text = "New API key issued. Copy it now — it will never be shown again."
+
+    tpl = "_team_keys_partial.html" if _is_htmx_request(request) else "team_detail.html"
+    return templates.TemplateResponse(
+        request=request,
+        name=tpl,
+        context={
+            "team": team,
+            "policies": VALID_TEAM_POLICIES,
+            "flash_msg": msg_text,
+            "error_msg": None,
+            "new_raw_key": issued["api_key"],
+        },
+        status_code=200,
+    )
+
+
+@app.post("/teams/{team_id}/keys/{key_id}/revoke", response_class=HTMLResponse)
+async def team_revoke_key_form(request: Request, team_id: str, key_id: str) -> Response:
+    """Revoke an API key from /teams/{id} via HTMX and clear Redis auth cache immediately."""
+    if not is_admin_authenticated(request):
+        return _unauthorized_admin_ui(request)
+
+    try:
+        team_uuid = UUID(team_id)
+        key_uuid = UUID(key_id)
+    except ValueError:
+        return HTMLResponse(content="Invalid UUID.", status_code=422)
+
+    pool = await _get_db_pool(request)
+    redis_client = getattr(request.app.state, "redis", None)
+    res = await revoke_team_api_key(pool, team_uuid, key_uuid)
+    if res is None:
+        return HTMLResponse(content="Key not found.", status_code=404)
+
+    revoked_key, revoked_hash = res
+    await _invalidate_team_auth_cache(request, pool, team_uuid, extra_key_hashes=[revoked_hash])
+    team = await fetch_team_detail(pool, team_uuid, redis_client=redis_client)
+    msg_text = f"Revoked key '{revoked_key['key_prefix']}...' and cleared Redis cache (gateway 401 within 30 s)."
+
+    if _is_htmx_request(request):
+        return templates.TemplateResponse(
+            request=request,
+            name="_team_keys_partial.html",
+            context={
+                "team": team,
+                "flash_msg": msg_text,
+                "error_msg": None,
+                "new_raw_key": None,
+            },
+            status_code=200,
+        )
+    return RedirectResponse(url=f"/teams/{team_id}?msg={quote_plus(msg_text)}", status_code=303)
 
 
 @app.get("/prompts", response_class=HTMLResponse)

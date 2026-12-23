@@ -1,37 +1,27 @@
-<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Tomato AI Platform — Control Plane</title>
-  <style>
-    body {
-      font-family: system-ui, -apple-system, sans-serif;
-      max-width: 720px;
-      margin: 3rem auto;
-      padding: 0 1.25rem;
-      line-height: 1.6;
-      color: #1f2937;
-    }
-    .card {
-      border: 1px solid #e5e7eb;
-      border-radius: 8px;
-      padding: 1.25rem;
-      background: #f9fafb;
-    }
-    code {
-      background: #eef2ff;
-      padding: 0.15rem 0.35rem;
-      border-radius: 4px;
-    }
-  </style>
-</head>
-<body>
-  <main class="card">
-    <h1>Tomato AI Platform — Control Plane</h1>
-    <p>Service <code>{{ service }}</code> is running.</p>
-    <p>Health endpoint: <a href="/health"><code>GET /health</code></a></p>
-    <p>Observability: <a href="/agent"><code>GET /agent</code></a> &middot; <a href="/dashboard"><code>GET /dashboard</code></a> &middot; <a href="/prompts"><code>GET /prompts</code></a> &middot; <a href="/evals"><code>GET /evals</code></a> &middot; <a href="/login"><code>Sign In</code></a></p>
-  </main>
-</body>
-</html>
+{% extends "base.html" %}
+{% set active_page = "" %}
+{% set header_title = "Tomato AI Platform — Control Plane" %}
+
+{% block title %}Tomato AI Platform — Control Plane{% endblock %}
+
+{% block header_actions %}
+<a role="button" class="outline compact" href="/login">Sign In</a>
+{% endblock %}
+
+{% block content %}
+<article class="panel">
+  <h1>Tomato AI Platform — Control Plane</h1>
+  <p>Service <code>{{ service }}</code> is running.</p>
+  <p>
+    Health endpoint: <a href="/health"><code>GET /health</code></a>
+  </p>
+  <p>
+    Sections:
+    <a href="/dashboard"><code>GET /dashboard</code></a> &middot;
+    <a href="/teams"><code>GET /teams</code></a> &middot;
+    <a href="/prompts"><code>GET /prompts</code></a> &middot;
+    <a href="/evals"><code>GET /evals</code></a> &middot;
+    <a href="/agent"><code>GET /agent</code></a>
+  </p>
+</article>
+{% endblock %}

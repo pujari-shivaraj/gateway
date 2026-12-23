@@ -1,16 +1,21 @@
 """Postgres analytics and trace detail queries for the control dashboard (off the hot path)."""
 
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import difflib
 import json
+import logging
 import statistics
 from typing import Any
 from uuid import UUID
 
 import asyncpg
+from redis.exceptions import RedisError
 
 from shared.db import fetch_with_retry, fetchrow_with_retry
+from shared.keys import generate_api_key
 from shared.templates import extract_variables
+
+logger = logging.getLogger(__name__)
 
 WINDOW_SPECS: dict[str, tuple[timedelta, str]] = {
     "1h": (timedelta(hours=1), "minute"),
@@ -305,24 +310,318 @@ async def fetch_trace_detail(pool, request_id: str) -> dict[str, Any] | None:
     return _serialize_trace_row(row)
 
 
-async def update_team_cache_settings(
+VALID_TEAM_POLICIES = ("cheapest", "fastest", "best_quality")
+
+LIST_TEAMS_SQL = """
+SELECT
+    t.id,
+    t.name,
+    t.policy,
+    t.rpm,
+    t.budget_inr,
+    t.budget_tokens,
+    t.blocked_topics,
+    t.cache_threshold,
+    t.cache_ttl_s,
+    t.created_at,
+    COUNT(DISTINCT k.id) FILTER (WHERE k.id IS NOT NULL AND NOT k.revoked)::int AS active_keys,
+    COUNT(DISTINCT k.id) FILTER (WHERE k.id IS NOT NULL)::int AS total_keys,
+    COALESCE(tr_m.spend_inr, 0)::float8 AS pg_spend_inr,
+    COALESCE(tr_m.spend_tokens, 0)::bigint AS pg_spend_tokens
+FROM teams t
+LEFT JOIN api_keys k ON k.team_id = t.id
+LEFT JOIN (
+    SELECT
+        team_id,
+        COALESCE(SUM(cost_inr), 0) AS spend_inr,
+        COALESCE(SUM(tokens_in + tokens_out), 0) AS spend_tokens
+    FROM traces
+    WHERE ts >= date_trunc('month', NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'
+    GROUP BY team_id
+) tr_m ON tr_m.team_id = t.id
+GROUP BY
+    t.id, t.name, t.policy, t.rpm, t.budget_inr, t.budget_tokens,
+    t.blocked_topics, t.cache_threshold, t.cache_ttl_s, t.created_at,
+    tr_m.spend_inr, tr_m.spend_tokens
+ORDER BY t.created_at DESC, t.name ASC
+"""
+
+FETCH_TEAM_BY_ID_SQL = """
+SELECT
+    t.id,
+    t.name,
+    t.policy,
+    t.rpm,
+    t.budget_inr,
+    t.budget_tokens,
+    t.blocked_topics,
+    t.cache_threshold,
+    t.cache_ttl_s,
+    t.created_at,
+    COALESCE(tr_m.spend_inr, 0)::float8 AS pg_spend_inr,
+    COALESCE(tr_m.spend_tokens, 0)::bigint AS pg_spend_tokens
+FROM teams t
+LEFT JOIN (
+    SELECT
+        team_id,
+        COALESCE(SUM(cost_inr), 0) AS spend_inr,
+        COALESCE(SUM(tokens_in + tokens_out), 0) AS spend_tokens
+    FROM traces
+    WHERE team_id = $1
+      AND ts >= date_trunc('month', NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'
+    GROUP BY team_id
+) tr_m ON tr_m.team_id = t.id
+WHERE t.id = $1
+"""
+
+
+def _serialize_team_row(data: dict[str, Any]) -> dict[str, Any]:
+    """Convert an asyncpg team row into a clean JSON-safe dictionary."""
+    return {
+        "id": str(data["id"]),
+        "name": str(data["name"]),
+        "policy": str(data["policy"]),
+        "rpm": int(data["rpm"]),
+        "budget_inr": round(float(data["budget_inr"]), 6),
+        "budget_tokens": int(data["budget_tokens"]),
+        "blocked_topics": [str(x) for x in (data.get("blocked_topics") or [])],
+        "cache_threshold": round(float(data["cache_threshold"]), 4),
+        "cache_ttl_s": int(data["cache_ttl_s"]),
+        "created_at": data["created_at"].isoformat() if isinstance(data.get("created_at"), datetime) else data.get("created_at"),
+    }
+
+
+def _attach_usage_metrics(
+    team_dict: dict[str, Any],
+    *,
+    spend_inr: float,
+    spend_tokens: int,
+    active_keys: int | None = None,
+    total_keys: int | None = None,
+) -> dict[str, Any]:
+    budget_inr = float(team_dict["budget_inr"])
+    budget_tokens = int(team_dict["budget_tokens"])
+    inr_pct = min(100.0, round((spend_inr / budget_inr) * 100.0, 1)) if budget_inr > 0 else (100.0 if spend_inr > 0 else 0.0)
+    tok_pct = min(100.0, round((spend_tokens / budget_tokens) * 100.0, 1)) if budget_tokens > 0 else (100.0 if spend_tokens > 0 else 0.0)
+    out = {
+        **team_dict,
+        "spend_inr": round(spend_inr, 6),
+        "spend_tokens": int(spend_tokens),
+        "spend_inr_pct": inr_pct,
+        "spend_tokens_pct": tok_pct,
+    }
+    if active_keys is not None:
+        out["active_keys"] = int(active_keys)
+    if total_keys is not None:
+        out["total_keys"] = int(total_keys)
+    return out
+
+
+async def _fetch_redis_monthly_usage(
+    redis_client,
+    team_ids: list[str],
+) -> dict[str, tuple[float, int]]:
+    """Fetch current UTC month INR spend and tokens per team in one Redis pipeline."""
+    if redis_client is None or not team_ids:
+        return {}
+    yyyymm = datetime.now(timezone.utc).strftime("%Y%m")
+    try:
+        async with redis_client.pipeline(transaction=False) as pipe:
+            for tid in team_ids:
+                pipe.get(f"spend_inr:{tid}:{yyyymm}")
+                pipe.get(f"tokens:{tid}:{yyyymm}")
+            raw_vals = await pipe.execute()
+    except (RedisError, OSError, TimeoutError) as exc:
+        logger.warning("Redis monthly spend lookup skipped (%s)", type(exc).__name__)
+        return {}
+
+    usage: dict[str, tuple[float, int]] = {}
+    for idx, tid in enumerate(team_ids):
+        raw_inr = raw_vals[idx * 2] if idx * 2 < len(raw_vals) else None
+        raw_tok = raw_vals[idx * 2 + 1] if idx * 2 + 1 < len(raw_vals) else None
+        try:
+            inr_val = float(raw_inr) if raw_inr is not None else 0.0
+        except (TypeError, ValueError):
+            inr_val = 0.0
+        try:
+            tok_val = int(float(raw_tok)) if raw_tok is not None else 0
+        except (TypeError, ValueError):
+            tok_val = 0
+        usage[tid] = (inr_val, tok_val)
+    return usage
+
+
+async def list_teams_with_usage(pool, redis_client=None) -> list[dict[str, Any]]:
+    """List all teams with current UTC month INR/token spend vs budget and key counts."""
+    rows = await fetch_with_retry(pool, LIST_TEAMS_SQL)
+    raw_rows = [dict(r) for r in rows]
+    team_ids = [str(r["id"]) for r in raw_rows]
+    redis_usage = await _fetch_redis_monthly_usage(redis_client, team_ids)
+
+    teams_out: list[dict[str, Any]] = []
+    for r in raw_rows:
+        base = _serialize_team_row(r)
+        tid = base["id"]
+        pg_inr = float(r.get("pg_spend_inr") or 0.0)
+        pg_tok = int(r.get("pg_spend_tokens") or 0)
+        rd_inr, rd_tok = redis_usage.get(tid, (0.0, 0))
+        teams_out.append(
+            _attach_usage_metrics(
+                base,
+                spend_inr=max(pg_inr, rd_inr),
+                spend_tokens=max(pg_tok, rd_tok),
+                active_keys=int(r.get("active_keys") or 0),
+                total_keys=int(r.get("total_keys") or 0),
+            )
+        )
+    return teams_out
+
+
+async def create_team_record(
+    pool,
+    *,
+    name: str,
+    policy: str = "cheapest",
+    rpm: int = 60,
+    budget_inr: float = 1000.0,
+    budget_tokens: int = 2_000_000,
+    blocked_topics: list[str] | None = None,
+    cache_threshold: float = 0.95,
+    cache_ttl_s: int = 3600,
+) -> dict[str, Any]:
+    """Insert a new team record and return its serialized config with zero initial spend."""
+    clean_name = name.strip()
+    if not clean_name:
+        raise ValueError("Team name is required.")
+    if policy not in VALID_TEAM_POLICIES:
+        raise ValueError(f"Policy must be one of {VALID_TEAM_POLICIES}.")
+    clean_topics = [t.strip() for t in (blocked_topics or []) if t.strip()]
+
+    row = await fetchrow_with_retry(
+        pool,
+        """
+        INSERT INTO teams (
+            name, policy, rpm, budget_inr, budget_tokens,
+            blocked_topics, cache_threshold, cache_ttl_s
+        )
+        VALUES ($1, $2, $3, $4, $5, $6::text[], $7, $8)
+        RETURNING
+            id, name, policy, rpm, budget_inr, budget_tokens,
+            blocked_topics, cache_threshold, cache_ttl_s, created_at
+        """,
+        clean_name,
+        policy,
+        int(rpm),
+        float(budget_inr),
+        int(budget_tokens),
+        clean_topics,
+        float(cache_threshold),
+        int(cache_ttl_s),
+    )
+    base = _serialize_team_row(dict(row))
+    return _attach_usage_metrics(
+        base,
+        spend_inr=0.0,
+        spend_tokens=0,
+        active_keys=0,
+        total_keys=0,
+    )
+
+
+async def fetch_team_detail(
+    pool,
+    team_id: UUID,
+    redis_client=None,
+) -> dict[str, Any] | None:
+    """Return one team with monthly usage and its API keys (by prefix only, never hash)."""
+    row = await fetchrow_with_retry(pool, FETCH_TEAM_BY_ID_SQL, team_id)
+    if row is None:
+        return None
+    r = dict(row)
+    base = _serialize_team_row(r)
+    redis_usage = await _fetch_redis_monthly_usage(redis_client, [base["id"]])
+    pg_inr = float(r.get("pg_spend_inr") or 0.0)
+    pg_tok = int(r.get("pg_spend_tokens") or 0)
+    rd_inr, rd_tok = redis_usage.get(base["id"], (0.0, 0))
+
+    key_rows = await fetch_with_retry(
+        pool,
+        """
+        SELECT id, team_id, key_prefix, revoked, created_at
+        FROM api_keys
+        WHERE team_id = $1
+        ORDER BY created_at DESC
+        """,
+        team_id,
+    )
+    keys_out = []
+    for raw_k in key_rows:
+        kd = dict(raw_k)
+        keys_out.append(
+            {
+                "id": str(kd["id"]),
+                "team_id": str(kd["team_id"]),
+                "key_prefix": str(kd["key_prefix"]),
+                "revoked": bool(kd["revoked"]),
+                "created_at": kd["created_at"].isoformat() if isinstance(kd.get("created_at"), datetime) else kd.get("created_at"),
+            }
+        )
+
+    active_count = sum(1 for k in keys_out if not k["revoked"])
+    detail = _attach_usage_metrics(
+        base,
+        spend_inr=max(pg_inr, rd_inr),
+        spend_tokens=max(pg_tok, rd_tok),
+        active_keys=active_count,
+        total_keys=len(keys_out),
+    )
+    detail["keys"] = keys_out
+    return detail
+
+
+async def update_team_settings(
     pool,
     team_id: UUID,
     *,
+    policy: str | None = None,
+    rpm: int | None = None,
+    budget_inr: float | None = None,
+    budget_tokens: int | None = None,
+    blocked_topics: list[str] | None = None,
     cache_threshold: float | None = None,
     cache_ttl_s: int | None = None,
 ) -> dict[str, Any] | None:
-    """Update team.cache_threshold and/or team.cache_ttl_s and return updated team metadata."""
+    """Update team policy, limits, guardrails, and/or cache config and return serialized team."""
     updates: list[str] = []
     params: list[Any] = []
+
+    if policy is not None:
+        if policy not in VALID_TEAM_POLICIES:
+            raise ValueError(f"Policy must be one of {VALID_TEAM_POLICIES}.")
+        params.append(policy)
+        updates.append(f"policy = ${len(params)}")
+    if rpm is not None:
+        params.append(int(rpm))
+        updates.append(f"rpm = ${len(params)}")
+    if budget_inr is not None:
+        params.append(float(budget_inr))
+        updates.append(f"budget_inr = ${len(params)}")
+    if budget_tokens is not None:
+        params.append(int(budget_tokens))
+        updates.append(f"budget_tokens = ${len(params)}")
+    if blocked_topics is not None:
+        clean_topics = [t.strip() for t in blocked_topics if t.strip()]
+        params.append(clean_topics)
+        updates.append(f"blocked_topics = ${len(params)}::text[]")
     if cache_threshold is not None:
         params.append(float(cache_threshold))
         updates.append(f"cache_threshold = ${len(params)}")
     if cache_ttl_s is not None:
         params.append(int(cache_ttl_s))
         updates.append(f"cache_ttl_s = ${len(params)}")
+
     if not updates:
-        raise ValueError("At least one field (cache_threshold or cache_ttl_s) is required.")
+        raise ValueError("At least one team field must be provided.")
 
     params.append(team_id)
     sql = f"""
@@ -336,26 +635,92 @@ async def update_team_cache_settings(
     row = await fetchrow_with_retry(pool, sql, *params)
     if row is None:
         return None
-    data = dict(row)
+    return _serialize_team_row(dict(row))
+
+
+async def update_team_cache_settings(
+    pool,
+    team_id: UUID,
+    *,
+    cache_threshold: float | None = None,
+    cache_ttl_s: int | None = None,
+) -> dict[str, Any] | None:
+    """Update team.cache_threshold and/or team.cache_ttl_s and return updated team metadata."""
+    if cache_threshold is None and cache_ttl_s is None:
+        raise ValueError("At least one field (cache_threshold or cache_ttl_s) is required.")
+    return await update_team_settings(
+        pool,
+        team_id,
+        cache_threshold=cache_threshold,
+        cache_ttl_s=cache_ttl_s,
+    )
+
+
+async def issue_team_api_key(pool, team_id: UUID) -> dict[str, Any] | None:
+    """Generate and persist a hashed tmt_ key for team_id, returning the raw key once."""
+    team_row = await fetchrow_with_retry(pool, "SELECT id FROM teams WHERE id = $1", team_id)
+    if team_row is None:
+        return None
+    raw_key, key_prefix, key_hash = generate_api_key()
+    row = await fetchrow_with_retry(
+        pool,
+        """
+        INSERT INTO api_keys (team_id, key_prefix, key_hash)
+        VALUES ($1, $2, $3)
+        RETURNING id, team_id, key_prefix, revoked, created_at
+        """,
+        team_id,
+        key_prefix,
+        key_hash,
+    )
+    kd = dict(row)
     return {
-        "id": str(data["id"]),
-        "name": str(data["name"]),
-        "policy": str(data["policy"]),
-        "rpm": int(data["rpm"]),
-        "budget_inr": float(data["budget_inr"]),
-        "budget_tokens": int(data["budget_tokens"]),
-        "blocked_topics": list(data.get("blocked_topics") or []),
-        "cache_threshold": float(data["cache_threshold"]),
-        "cache_ttl_s": int(data["cache_ttl_s"]),
-        "created_at": data["created_at"].isoformat() if isinstance(data.get("created_at"), datetime) else data.get("created_at"),
+        "id": str(kd["id"]),
+        "team_id": str(kd["team_id"]),
+        "key_prefix": str(kd["key_prefix"]),
+        "revoked": bool(kd["revoked"]),
+        "created_at": kd["created_at"].isoformat() if isinstance(kd.get("created_at"), datetime) else kd.get("created_at"),
+        "api_key": raw_key,
     }
 
 
+async def revoke_team_api_key(
+    pool,
+    team_id: UUID,
+    key_id: UUID,
+) -> tuple[dict[str, Any], str] | None:
+    """Mark api_keys.revoked = TRUE and return (serialized_key, key_hash) for Redis invalidation."""
+    row = await fetchrow_with_retry(
+        pool,
+        """
+        UPDATE api_keys
+        SET revoked = TRUE
+        WHERE id = $1 AND team_id = $2
+        RETURNING id, team_id, key_prefix, key_hash, revoked, created_at
+        """,
+        key_id,
+        team_id,
+    )
+    if row is None:
+        return None
+    kd = dict(row)
+    return (
+        {
+            "id": str(kd["id"]),
+            "team_id": str(kd["team_id"]),
+            "key_prefix": str(kd["key_prefix"]),
+            "revoked": bool(kd["revoked"]),
+            "created_at": kd["created_at"].isoformat() if isinstance(kd.get("created_at"), datetime) else kd.get("created_at"),
+        },
+        str(kd["key_hash"]),
+    )
+
+
 async def fetch_active_key_hashes_for_team(pool, team_id: UUID) -> list[str]:
-    """Return active key_hash values for a team so Redis auth caches can be invalidated."""
+    """Return all key_hash values for a team so Redis auth caches can be invalidated."""
     rows = await fetch_with_retry(
         pool,
-        "SELECT key_hash FROM api_keys WHERE team_id = $1 AND NOT revoked",
+        "SELECT key_hash FROM api_keys WHERE team_id = $1",
         team_id,
     )
     return [str(r["key_hash"]) for r in rows]

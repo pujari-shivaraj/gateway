@@ -1,0 +1,63 @@
+{% if error_msg %}
+<div class="alert-err" role="alert">{{ error_msg }}</div>
+{% endif %}
+{% if flash_msg %}
+<div class="alert-ok" role="status">{{ flash_msg }}</div>
+{% endif %}
+
+<h2>All Teams ({{ teams | length }})</h2>
+{% if teams %}
+<div class="table-wrap">
+  <table>
+    <thead>
+      <tr>
+        <th>Team</th>
+        <th>Policy &amp; RPM</th>
+        <th>Month Spend vs INR Budget</th>
+        <th>Month Tokens vs Budget</th>
+        <th>Keys</th>
+        <th>Cache / Guardrails</th>
+        <th>Manage</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for t in teams %}
+      <tr>
+        <td>
+          <strong><a href="/teams/{{ t.id }}">{{ t.name }}</a></strong>
+          <div class="small muted mono">{{ t.id }}</div>
+        </td>
+        <td>
+          <span class="badge">{{ t.policy }}</span>
+          <div class="small mono" style="margin-top:0.25rem;">{{ t.rpm }} RPM</div>
+        </td>
+        <td style="min-width:190px;">
+          <div class="small mono">
+            ₹{{ "%.2f"|format(t.spend_inr) }} / ₹{{ "%.2f"|format(t.budget_inr) }} ({{ "%.1f"|format(t.spend_inr_pct) }}%)
+          </div>
+          <progress value="{{ t.spend_inr }}" max="{{ t.budget_inr if t.budget_inr > 0 else 1 }}"></progress>
+        </td>
+        <td style="min-width:190px;">
+          <div class="small mono">
+            {{ "{:,}".format(t.spend_tokens) }} / {{ "{:,}".format(t.budget_tokens) }} ({{ "%.1f"|format(t.spend_tokens_pct) }}%)
+          </div>
+          <progress value="{{ t.spend_tokens }}" max="{{ t.budget_tokens if t.budget_tokens > 0 else 1 }}"></progress>
+        </td>
+        <td class="mono small">
+          {{ t.active_keys }} active / {{ t.total_keys }} total
+        </td>
+        <td class="small">
+          <div>Threshold: <span class="mono">{{ t.cache_threshold }}</span> &middot; TTL: <span class="mono">{{ t.cache_ttl_s }}s</span></div>
+          <div>Topics: <span class="mono">{{ t.blocked_topics | join(", ") if t.blocked_topics else "none" }}</span></div>
+        </td>
+        <td>
+          <a role="button" class="outline compact" href="/teams/{{ t.id }}">Edit &amp; Keys</a>
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% else %}
+<p class="muted">No teams created yet. Use the form above to add your first team.</p>
+{% endif %}
