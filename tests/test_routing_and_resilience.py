@@ -214,7 +214,10 @@ class StubPool:
     async def acquire(self):
         yield StubConn()
 
-    async def fetchrow(self, sql: str, key_hash: str):
+    async def fetchrow(self, sql: str, *args):
+        if "FROM api_keys" not in sql or not args:
+            return None
+        key_hash = args[0]
         if key_hash != self.key_hash:
             return None
         return {
@@ -632,6 +635,10 @@ async def test_streaming_fallback_before_first_byte_and_mid_stream_error(
     ).encode("utf-8")
 
     with respx.mock(assert_all_called=False) as mock_router:
+        __import__("shared.embeddings", fromlist=["clear_embed_cache"]).clear_embed_cache()
+        mock_router.post("https://generativelanguage.googleapis.com/v1beta/openai/embeddings").mock(
+            return_value=httpx.Response(500, json={"error": {"message": "skip cache embed in fallback test"}})
+        )
         mock_router.post("https://api.groq.com/openai/v1/chat/completions").mock(
             return_value=httpx.Response(503, json={"error": {"message": "groq down"}})
         )

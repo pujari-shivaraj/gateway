@@ -2,12 +2,16 @@
 
 import html
 import json
+import logging
 from pathlib import Path
 from urllib.parse import parse_qs
+from uuid import UUID
 
 from fastapi import FastAPI, Request, Response
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
+from pydantic import BaseModel, Field, ValidationError
+from redis.exceptions import RedisError
 
 from control.auth import (
     ADMIN_COOKIE_NAME,
@@ -18,10 +22,25 @@ from control.auth import (
     unauthorized_json_response,
     verify_admin_token,
 )
-from control.queries import fetch_dashboard_data, fetch_trace_detail, normalize_window
+from control.queries import (
+    fetch_active_key_hashes_for_team,
+    fetch_dashboard_data,
+    fetch_trace_detail,
+    normalize_window,
+    update_team_cache_settings,
+)
 from shared.config import get_settings
 from shared.db import create_db_pool
 from shared.health import build_lifespan, run_health_check
+
+logger = logging.getLogger(__name__)
+
+
+class TeamCachePatchRequest(BaseModel):
+    """Validated payload for PATCH /api/teams/{id}."""
+
+    cache_threshold: float | None = Field(default=None, ge=0.0, le=1.0)
+    cache_ttl_s: int | None = Field(default=None, ge=0)
 
 TEMPLATES_DIR = Path(__file__).resolve().parent / "templates"
 templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
@@ -274,3 +293,84 @@ async def api_trace_detail(request: Request, request_id: str) -> Response:
             },
         )
     return JSONResponse(status_code=200, content=trace)
+
+
+@app.patch("/api/teams/{team_id}")
+async def api_patch_team(request: Request, team_id: str) -> Response:
+    """Update team cache_threshold / cache_ttl_s (Bearer ADMIN_TOKEN or cookie) and bust Redis auth cache."""
+    if not is_admin_authenticated(request):
+        return unauthorized_json_response()
+
+    try:
+        team_uuid = UUID(team_id)
+    except ValueError:
+        return JSONResponse(
+            status_code=422,
+            content={
+                "error": {
+                    "message": f"Invalid team UUID '{team_id}'.",
+                    "type": "invalid_request_error",
+                    "code": "invalid_request",
+                }
+            },
+        )
+
+    try:
+        raw_body = await request.json()
+        patch = TeamCachePatchRequest.model_validate(raw_body)
+    except (ValueError, ValidationError) as exc:
+        return JSONResponse(
+            status_code=422,
+            content={
+                "error": {
+                    "message": f"Invalid team update payload: {exc}",
+                    "type": "invalid_request_error",
+                    "code": "invalid_request",
+                }
+            },
+        )
+
+    if patch.cache_threshold is None and patch.cache_ttl_s is None:
+        return JSONResponse(
+            status_code=422,
+            content={
+                "error": {
+                    "message": "Provide cache_threshold and/or cache_ttl_s.",
+                    "type": "invalid_request_error",
+                    "code": "invalid_request",
+                }
+            },
+        )
+
+    pool = await _get_db_pool(request)
+    updated = await update_team_cache_settings(
+        pool,
+        team_uuid,
+        cache_threshold=patch.cache_threshold,
+        cache_ttl_s=patch.cache_ttl_s,
+    )
+    if updated is None:
+        return JSONResponse(
+            status_code=404,
+            content={
+                "error": {
+                    "message": f"Team '{team_id}' not found.",
+                    "type": "not_found_error",
+                    "code": "team_not_found",
+                }
+            },
+        )
+
+    redis_client = getattr(request.app.state, "redis", None)
+    if redis_client is not None:
+        try:
+            key_hashes = await fetch_active_key_hashes_for_team(pool, team_uuid)
+            if key_hashes:
+                async with redis_client.pipeline(transaction=False) as pipe:
+                    for kh in key_hashes:
+                        pipe.delete(f"auth:key:{kh}")
+                    await pipe.execute()
+        except (RedisError, OSError, TimeoutError) as exc:
+            logger.warning("Redis auth invalidation skipped for team=%s: %s", team_id, type(exc).__name__)
+
+    return JSONResponse(status_code=200, content=updated)

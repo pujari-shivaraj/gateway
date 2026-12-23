@@ -3,6 +3,7 @@
 from datetime import datetime, timedelta
 import json
 from typing import Any
+from uuid import UUID
 
 from shared.db import fetch_with_retry, fetchrow_with_retry
 
@@ -50,7 +51,14 @@ SELECT
     COALESCE(t.name, tr.team_id::text, 'unauthenticated') AS team_name,
     tr.team_id::text AS team_id,
     ROUND(COALESCE(SUM(tr.cost_inr), 0)::numeric, 6)::float8 AS spend_inr,
-    COUNT(*)::int AS request_count
+    COUNT(*)::int AS request_count,
+    COUNT(*) FILTER (WHERE tr.cache_hit IS TRUE)::int AS cache_hits,
+    COUNT(*) FILTER (WHERE tr.cache_hit IS NOT NULL)::int AS cache_eligible,
+    COALESCE(
+        COUNT(*) FILTER (WHERE tr.cache_hit IS TRUE)::float8
+            / NULLIF(COUNT(*) FILTER (WHERE tr.cache_hit IS NOT NULL), 0),
+        0.0
+    )::float8 AS cache_hit_rate
 FROM traces tr
 LEFT JOIN teams t ON tr.team_id = t.id
 WHERE tr.ts >= NOW() - $1::interval
@@ -210,15 +218,27 @@ async def fetch_dashboard_data(
     summary = dict(summary_row) if summary_row is not None else {}
 
     spend_rows = await fetch_with_retry(pool, SPEND_BY_TEAM_SQL, interval)
-    spend_by_team = [
-        {
-            "team_name": str(r["team_name"]),
-            "team_id": str(r["team_id"]) if r["team_id"] is not None else None,
-            "spend_inr": float(r["spend_inr"] or 0.0),
-            "request_count": int(r["request_count"] or 0),
-        }
-        for r in spend_rows
-    ]
+    spend_by_team = []
+    for raw_r in spend_rows:
+        r = dict(raw_r)
+        hits = int(r.get("cache_hits") or 0)
+        eligible = int(r.get("cache_eligible") or 0)
+        rate = (
+            float(r["cache_hit_rate"])
+            if r.get("cache_hit_rate") is not None
+            else (round(hits / eligible, 4) if eligible > 0 else 0.0)
+        )
+        spend_by_team.append(
+            {
+                "team_name": str(r["team_name"]),
+                "team_id": str(r["team_id"]) if r.get("team_id") is not None else None,
+                "spend_inr": float(r.get("spend_inr") or 0.0),
+                "request_count": int(r.get("request_count") or 0),
+                "cache_hits": hits,
+                "cache_eligible": eligible,
+                "cache_hit_rate": round(rate, 4),
+            }
+        )
 
     series_rows = await fetch_with_retry(pool, REQUESTS_OVER_TIME_SQL, interval, trunc)
     requests_over_time = [
@@ -278,3 +298,59 @@ async def fetch_trace_detail(pool, request_id: str) -> dict[str, Any] | None:
     if row is None:
         return None
     return _serialize_trace_row(row)
+
+
+async def update_team_cache_settings(
+    pool,
+    team_id: UUID,
+    *,
+    cache_threshold: float | None = None,
+    cache_ttl_s: int | None = None,
+) -> dict[str, Any] | None:
+    """Update team.cache_threshold and/or team.cache_ttl_s and return updated team metadata."""
+    updates: list[str] = []
+    params: list[Any] = []
+    if cache_threshold is not None:
+        params.append(float(cache_threshold))
+        updates.append(f"cache_threshold = ${len(params)}")
+    if cache_ttl_s is not None:
+        params.append(int(cache_ttl_s))
+        updates.append(f"cache_ttl_s = ${len(params)}")
+    if not updates:
+        raise ValueError("At least one field (cache_threshold or cache_ttl_s) is required.")
+
+    params.append(team_id)
+    sql = f"""
+    UPDATE teams
+    SET {', '.join(updates)}
+    WHERE id = ${len(params)}
+    RETURNING
+        id, name, policy, rpm, budget_inr, budget_tokens,
+        blocked_topics, cache_threshold, cache_ttl_s, created_at
+    """
+    row = await fetchrow_with_retry(pool, sql, *params)
+    if row is None:
+        return None
+    data = dict(row)
+    return {
+        "id": str(data["id"]),
+        "name": str(data["name"]),
+        "policy": str(data["policy"]),
+        "rpm": int(data["rpm"]),
+        "budget_inr": float(data["budget_inr"]),
+        "budget_tokens": int(data["budget_tokens"]),
+        "blocked_topics": list(data.get("blocked_topics") or []),
+        "cache_threshold": float(data["cache_threshold"]),
+        "cache_ttl_s": int(data["cache_ttl_s"]),
+        "created_at": data["created_at"].isoformat() if isinstance(data.get("created_at"), datetime) else data.get("created_at"),
+    }
+
+
+async def fetch_active_key_hashes_for_team(pool, team_id: UUID) -> list[str]:
+    """Return active key_hash values for a team so Redis auth caches can be invalidated."""
+    rows = await fetch_with_retry(
+        pool,
+        "SELECT key_hash FROM api_keys WHERE team_id = $1 AND NOT revoked",
+        team_id,
+    )
+    return [str(r["key_hash"]) for r in rows]

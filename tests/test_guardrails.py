@@ -254,7 +254,10 @@ class GuardrailPool:
 
         yield _Conn()
 
-    async def fetchrow(self, sql: str, key_hash: str):
+    async def fetchrow(self, sql: str, *args):
+        if "FROM api_keys" not in sql or not args:
+            return None
+        key_hash = args[0]
         if key_hash != self.key_hash:
             return None
         return {
@@ -274,6 +277,9 @@ class GuardrailPool:
 
     async def fetchval(self, sql: str, *args):
         return 1
+
+    async def execute(self, sql: str, *args):
+        return "OK"
 
     async def close(self) -> None:
         return None

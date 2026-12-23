@@ -2,6 +2,7 @@
 
 import asyncio
 from collections.abc import AsyncIterator
+from copy import deepcopy
 import json
 import time
 from typing import Any
@@ -13,6 +14,14 @@ import httpx
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from gateway.auth import require_team
+from gateway.cache import (
+    SSE_REPLAY_CHUNK_CHARS,
+    CacheLookupResult,
+    increment_cache_hit,
+    lookup_cache,
+    should_store_response,
+    store_cache_entry,
+)
 from gateway.errors import GatewayError
 from gateway.limits import charge_usage, check_limits
 from gateway.policy import check_blocked_topics
@@ -152,7 +161,7 @@ def _count_chunk_chars(chunk: dict[str, Any]) -> int:
 
 
 def _tomato_headers(ctx: RequestContext, *, include_cost: bool = False) -> dict[str, str]:
-    """Return Tomato response metadata headers plus rate-limit headers."""
+    """Return Tomato response metadata headers plus rate-limit and cache headers."""
     headers = {
         **ctx.rate_limit_headers,
         "X-Tomato-Request-Id": ctx.request_id,
@@ -160,6 +169,10 @@ def _tomato_headers(ctx: RequestContext, *, include_cost: bool = False) -> dict[
         "X-Tomato-Model": ctx.model_used,
         "X-Tomato-Fallbacks": str(ctx.fallbacks),
     }
+    if ctx.cache_hit is True:
+        headers["X-Tomato-Cache"] = "hit"
+    elif ctx.cache_hit is False:
+        headers["X-Tomato-Cache"] = "miss"
     if include_cost:
         headers["X-Tomato-Cost-INR"] = f"{ctx.cost_inr:.6f}"
     return headers
@@ -195,6 +208,151 @@ async def _record_latency_background(
     if latency_ms is not None:
         record_provider_ttft(provider_name, latency_ms, alpha=RESILIENCE_CONFIG.latency_ewma_alpha)
     await sync_latency_stats(redis_client, RESILIENCE_CONFIG)
+
+
+def _schedule_cache_store_if_eligible(
+    background_tasks: BackgroundTasks,
+    db_pool,
+    team: Team,
+    cache_lookup: CacheLookupResult | None,
+    response: dict[str, Any],
+) -> None:
+    """Schedule Postgres cache insert in background when eligible, embedded, and stop without tool_calls."""
+    if (
+        cache_lookup is None
+        or not cache_lookup.eligible
+        or cache_lookup.embedding is None
+        or cache_lookup.exact_hash is None
+    ):
+        return
+    if not should_store_response(response):
+        return
+    background_tasks.add_task(
+        store_cache_entry,
+        db_pool,
+        team_id=team.id,
+        exact_hash=cache_lookup.exact_hash,
+        embedding=cache_lookup.embedding,
+        entities=cache_lookup.entities or [],
+        response=deepcopy(response),
+        ttl_s=team.cache_ttl_s,
+    )
+
+
+def _build_cache_hit_response(
+    cache_lookup: CacheLookupResult,
+    body: ChatCompletionRequest,
+    ctx: RequestContext,
+    db_pool,
+    redis_client,
+    background_tasks: BackgroundTasks,
+) -> JSONResponse | StreamingResponse:
+    """Serve a semantic cache hit (with fresh id, zero cost, no budget charge, and ~20-char SSE replay)."""
+    assert cache_lookup.hit is not None
+    cached_resp = deepcopy(cache_lookup.hit.response)
+    stored_model = str(cached_resp.get("model") or body.model)
+    stable_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
+    now_ts = int(time.time())
+
+    ctx.cache_hit = True
+    ctx.provider = "cache"
+    ctx.model_used = stored_model
+    ctx.tokens_in = 0
+    ctx.tokens_out = 0
+    ctx.tokens_total = 0
+    ctx.usage_estimated = False
+    ctx.cost_inr = 0.0
+    ctx.provider_ms = 0.0
+
+    background_tasks.add_task(increment_cache_hit, db_pool, cache_lookup.hit.entry_id)
+
+    if not body.stream:
+        cached_resp["id"] = stable_id
+        cached_resp["created"] = now_ts
+        cached_resp["model"] = body.model
+        ctx.total_ms = (time.monotonic() - ctx.started_at) * 1000.0
+        ctx.response_preview = extract_response_preview(response=cached_resp)
+        if not ctx.trace_emitted:
+            ctx.trace_emitted = True
+            background_tasks.add_task(emit_trace_event, redis_client, build_trace_event(ctx))
+        return JSONResponse(
+            status_code=200,
+            content=cached_resp,
+            headers=_tomato_headers(ctx, include_cost=True),
+            background=background_tasks,
+        )
+
+    client_wants_usage = bool((body.stream_options or {}).get("include_usage", False))
+    choices = cached_resp.get("choices") or [{}]
+    first_choice = choices[0] if isinstance(choices[0], dict) else {}
+    msg = first_choice.get("message") or {}
+    content = str(msg.get("content") or "")
+    pieces = [
+        content[i : i + SSE_REPLAY_CHUNK_CHARS]
+        for i in range(0, len(content), SSE_REPLAY_CHUNK_CHARS)
+    ] or [""]
+
+    async def replay_generator() -> AsyncIterator[str]:
+        completed_cleanly = False
+        try:
+            for idx, piece in enumerate(pieces):
+                if idx == 0:
+                    ctx.ttft_ms = (time.monotonic() - ctx.started_at) * 1000.0
+                    delta = {"role": "assistant", "content": piece}
+                else:
+                    delta = {"content": piece}
+                chunk = {
+                    "id": stable_id,
+                    "object": "chat.completion.chunk",
+                    "created": now_ts,
+                    "model": body.model,
+                    "choices": [{"index": 0, "delta": delta, "finish_reason": None}],
+                }
+                yield f"data: {json.dumps(chunk)}\n\n"
+
+            stop_chunk = {
+                "id": stable_id,
+                "object": "chat.completion.chunk",
+                "created": now_ts,
+                "model": body.model,
+                "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+            }
+            yield f"data: {json.dumps(stop_chunk)}\n\n"
+
+            if client_wants_usage:
+                usage_chunk = {
+                    "id": stable_id,
+                    "object": "chat.completion.chunk",
+                    "created": now_ts,
+                    "model": body.model,
+                    "choices": [],
+                    "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+                }
+                yield f"data: {json.dumps(usage_chunk)}\n\n"
+
+            ctx.total_ms = (time.monotonic() - ctx.started_at) * 1000.0
+            yield "data: [DONE]\n\n"
+            completed_cleanly = True
+        finally:
+            _schedule_stream_trace(
+                ctx,
+                redis_client,
+                background_tasks,
+                completed_cleanly=completed_cleanly,
+                content_text=content,
+            )
+
+    headers = {
+        **_tomato_headers(ctx, include_cost=False),
+        "Cache-Control": "no-cache",
+        "X-Accel-Buffering": "no",
+    }
+    return StreamingResponse(
+        replay_generator(),
+        media_type="text/event-stream",
+        headers=headers,
+        background=background_tasks,
+    )
 
 
 async def _build_non_streaming_response(
@@ -297,8 +455,10 @@ def _build_streaming_response(
     settings: Settings,
     redis_client,
     background_tasks: BackgroundTasks,
+    cache_lookup: CacheLookupResult | None = None,
+    db_pool=None,
 ) -> StreamingResponse:
-    """Stream SSE chunks from an opened upstream iterator; charge usage and trace in finally."""
+    """Stream SSE chunks from an opened upstream iterator; charge usage, store cache, and trace in finally."""
     client_wants_usage = bool((body.stream_options or {}).get("include_usage", False))
     stable_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
     stream_started = time.monotonic()
@@ -311,10 +471,11 @@ def _build_streaming_response(
         output_chars = 0
         text_chunks: list[str] = []
         tool_names: list[str] = []
+        last_finish_reason: str | None = None
         completed_cleanly = False
 
         def process_chunk(chunk: dict[str, Any]) -> str | None:
-            nonlocal saw_usage, output_chars
+            nonlocal saw_usage, output_chars, last_finish_reason
             extracted = _extract_provider_usage(chunk.get("usage"))
             if extracted is not None:
                 ctx.tokens_in, ctx.tokens_out, ctx.tokens_total = extracted
@@ -323,6 +484,8 @@ def _build_streaming_response(
             for choice in chunk.get("choices") or []:
                 if not isinstance(choice, dict):
                     continue
+                if choice.get("finish_reason") is not None:
+                    last_finish_reason = str(choice["finish_reason"])
                 delta = choice.get("delta") or {}
                 if isinstance(delta.get("content"), str):
                     text_chunks.append(delta["content"])
@@ -417,6 +580,28 @@ def _build_streaming_response(
                     tokens_total=ctx.tokens_total or 0,
                     cost_inr_amount=ctx.cost_inr,
                 )
+                if last_finish_reason == "stop" and not tool_names:
+                    assembled = {
+                        "id": stable_id,
+                        "object": "chat.completion",
+                        "created": int(time.time()),
+                        "model": body.model,
+                        "choices": [
+                            {
+                                "index": 0,
+                                "message": {"role": "assistant", "content": "".join(text_chunks)},
+                                "finish_reason": "stop",
+                            }
+                        ],
+                        "usage": {
+                            "prompt_tokens": ctx.tokens_in,
+                            "completion_tokens": ctx.tokens_out,
+                            "total_tokens": ctx.tokens_total or 0,
+                        },
+                    }
+                    _schedule_cache_store_if_eligible(
+                        background_tasks, db_pool, ctx.team, cache_lookup, assembled
+                    )
         finally:
             _schedule_stream_trace(
                 ctx,
@@ -595,6 +780,29 @@ async def chat_completions(
         settings=settings,
     )
 
+    db_pool = getattr(request.app.state, "db_pool", None)
+    cache_lookup = await lookup_cache(
+        db_pool,
+        team,
+        upstream_payload,
+        cache_header=request.headers.get("x-tomato-cache"),
+        chaos_active=bool(chaos_providers),
+        prompt_name=ctx.prompt_name,
+        prompt_version=ctx.prompt_version,
+        http_client=http_client,
+        settings=settings,
+    )
+    ctx.cache_hit = (cache_lookup.hit is not None) if cache_lookup.eligible else None
+    if cache_lookup.hit is not None:
+        return _build_cache_hit_response(
+            cache_lookup,
+            body,
+            ctx,
+            db_pool,
+            redis_client,
+            background_tasks,
+        )
+
     candidate_list = candidates(team, body.model, settings)
     if not candidate_list:
         raise GatewayError(
@@ -639,6 +847,9 @@ async def chat_completions(
                 is_probe=False,
                 provider_ms=buffered_ms,
             )
+            _schedule_cache_store_if_eligible(
+                background_tasks, db_pool, team, cache_lookup, validated_resp
+            )
             return _build_buffered_schema_streaming_response(
                 validated_resp,
                 body,
@@ -661,6 +872,8 @@ async def chat_completions(
             settings=settings,
             redis_client=redis_client,
             background_tasks=background_tasks,
+            cache_lookup=cache_lookup,
+            db_pool=db_pool,
         )
 
     assert outcome.response is not None
@@ -682,6 +895,9 @@ async def chat_completions(
             provider_ms=provider_ms,
         )
 
+    _schedule_cache_store_if_eligible(
+        background_tasks, db_pool, team, cache_lookup, final_resp
+    )
     return await _build_non_streaming_response(
         final_resp,
         body,

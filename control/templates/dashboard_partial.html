@@ -11,6 +11,37 @@
 
 <script id="chart-data" type="application/json">{{ chart_json | safe }}</script>
 
+{% if data.spend_by_team %}
+<section class="card table-wrap" style="margin-bottom: 1rem;" aria-label="Per-team spend and cache hit rate">
+  <div class="table-header">
+    <h2>Team Spend &amp; Cache Hit Rate</h2>
+    <span class="muted">Cache hit rate = hits / eligible requests</span>
+  </div>
+  <table>
+    <thead>
+      <tr>
+        <th>Team</th>
+        <th>Requests</th>
+        <th>Spend (INR)</th>
+        <th>Cache Hits / Eligible</th>
+        <th>Cache Hit Rate</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for tm in data.spend_by_team %}
+      <tr>
+        <td>{{ tm.team_name }}</td>
+        <td class="mono">{{ tm.request_count }}</td>
+        <td class="mono">₹{{ "%.6f"|format(tm.spend_inr or 0) }}</td>
+        <td class="mono">{{ tm.cache_hits or 0 }} / {{ tm.cache_eligible or 0 }}</td>
+        <td class="mono">{{ "%.1f"|format((tm.cache_hit_rate or 0) * 100) }}%</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</section>
+{% endif %}
+
 <section class="card table-wrap" aria-label="Latest 50 traces">
   <div class="table-header">
     <h2>Latest Traces ({{ data.traces | length }})</h2>

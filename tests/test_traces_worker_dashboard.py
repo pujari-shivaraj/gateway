@@ -238,7 +238,10 @@ class TraceTeamPool:
 
         yield _Conn()
 
-    async def fetchrow(self, sql: str, key_hash: str):
+    async def fetchrow(self, sql: str, *args):
+        if "FROM api_keys" not in sql or not args:
+            return None
+        key_hash = args[0]
         if key_hash != self.key_hash:
             return None
         return {
@@ -413,7 +416,7 @@ async def test_gateway_emits_traces_for_success_errors_and_streams(
     assert ev_ok["cost_inr"] > 0
     assert ev_ok["provider_ms"] is not None
     assert ev_ok["overhead_ms"] == max(0.0, round(ev_ok["latency_ms"] - ev_ok["provider_ms"], 3))
-    assert ev_ok["cache_hit"] is None
+    assert ev_ok["cache_hit"] is False
     assert ev_ok["chaos"] is False
     assert ev_ok["redactions"] == {"phone": 15}
     assert "[PHONE]" in ev_ok["prompt_preview"]
@@ -444,10 +447,11 @@ async def test_gateway_emits_traces_for_success_errors_and_streams(
     assert ev_stream["tokens_in"] == 7 and ev_stream["tokens_out"] == 3
     assert ev_stream["response_preview"] == "Streamed reply."
 
-    # Event 4: Chaos 502 error
+    # Event 4: Chaos 502 error (ineligible for semantic cache -> None)
     ev_502 = events[4]
     assert ev_502["status_code"] == 502
     assert ev_502["error_code"] == "all_providers_failed"
+    assert ev_502["cache_hit"] is None
     assert ev_502["chaos"] is True
     assert ev_502["fallbacks"] >= 1
 

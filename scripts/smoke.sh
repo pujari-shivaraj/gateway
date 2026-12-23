@@ -421,6 +421,79 @@ check_trace_redaction_pipeline() {
   echo "OK: async trace ${req_id} landed on control plane with prompt_preview containing [PHONE]"
 }
 
+check_semantic_cache() {
+  local cache_key_1
+  cache_key_1="$(create_eval_team '{}')"
+  local cache_key_2
+  cache_key_2="$(create_eval_team '{}')"
+  local chat_url="${GATEWAY_URL}/v1/chat/completions"
+  local prompt_payload='{"model":"auto","temperature":0,"messages":[{"role":"user","content":"What color is a ripe tomato? Reply in two words."}]}'
+
+  local hdr_file
+  hdr_file="$(mktemp)"
+  trap 'rm -f "$hdr_file"' RETURN
+
+  local r1 c1 b1
+  if ! r1=$(curl -sS --max-time 60 -D "$hdr_file" -X POST \
+    -H "Authorization: Bearer ${cache_key_1}" \
+    -H "Content-Type: application/json" \
+    -d "$prompt_payload" \
+    -w $'\n%{http_code}' "$chat_url"); then
+    echo "FAIL: semantic cache call 1 — curl request failed" >&2
+    exit 1
+  fi
+  c1="${r1##*$'\n'}"
+  c1="${c1//$'\r'/}"
+  b1="${r1%$'\n'*}"
+  if [ "$c1" != "200" ]; then
+    echo "FAIL: semantic cache call 1 expected 200, got HTTP ${c1}: ${b1}" >&2
+    exit 1
+  fi
+
+  # Allow background cache store (embedding + Postgres insert) to commit before 2nd query.
+  sleep 2
+
+  : > "$hdr_file"
+  local r2 c2 b2 h2
+  if ! r2=$(curl -sS --max-time 60 -D "$hdr_file" -X POST \
+    -H "Authorization: Bearer ${cache_key_1}" \
+    -H "Content-Type: application/json" \
+    -d "$prompt_payload" \
+    -w $'\n%{http_code}' "$chat_url"); then
+    echo "FAIL: semantic cache call 2 — curl request failed" >&2
+    exit 1
+  fi
+  c2="${r2##*$'\n'}"
+  c2="${c2//$'\r'/}"
+  b2="${r2%$'\n'*}"
+  h2="$(grep -i '^x-tomato-cache:' "$hdr_file" | head -n 1 | cut -d':' -f2- | tr -d '[:space:]\r' | tr '[:upper:]' '[:lower:]')"
+  if [ "$c2" != "200" ] || [ "$h2" != "hit" ]; then
+    echo "FAIL: semantic cache call 2 expected HTTP 200 and X-Tomato-Cache: hit, got HTTP ${c2} header='${h2}' body=${b2}" >&2
+    exit 1
+  fi
+
+  : > "$hdr_file"
+  local r3 c3 b3 h3
+  if ! r3=$(curl -sS --max-time 60 -D "$hdr_file" -X POST \
+    -H "Authorization: Bearer ${cache_key_2}" \
+    -H "Content-Type: application/json" \
+    -d "$prompt_payload" \
+    -w $'\n%{http_code}' "$chat_url"); then
+    echo "FAIL: semantic cache cross-team check — curl request failed" >&2
+    exit 1
+  fi
+  c3="${r3##*$'\n'}"
+  c3="${c3//$'\r'/}"
+  b3="${r3%$'\n'*}"
+  h3="$(grep -i '^x-tomato-cache:' "$hdr_file" | head -n 1 | cut -d':' -f2- | tr -d '[:space:]\r' | tr '[:upper:]' '[:lower:]')"
+  if [ "$c3" != "200" ] || [ "$h3" = "hit" ]; then
+    echo "FAIL: fresh team expected no cache hit, got HTTP ${c3} X-Tomato-Cache='${h3}'" >&2
+    exit 1
+  fi
+
+  echo "OK: semantic cache hit on 2nd call (team-isolated; fresh team got X-Tomato-Cache=${h3:-miss})"
+}
+
 check_health "gateway" "$GATEWAY_URL"
 check_health "control" "$CONTROL_URL"
 check_eval_team_and_completions
@@ -429,5 +502,6 @@ check_rpm_limit
 check_budget_limit
 check_blocked_topic
 check_trace_redaction_pipeline
+check_semantic_cache
 
 echo "All smoke checks passed."
