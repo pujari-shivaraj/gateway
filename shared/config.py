@@ -64,6 +64,7 @@ class Settings(BaseSettings):
     EVAL_HOOKS_ENABLED: bool = False
     ADMIN_TOKEN: str = ""
     GATEWAY_URL: str = "http://localhost:8000"
+    CONTROL_URL: str = "http://localhost:8001"
     EVAL_RUNNER_KEY: str = ""
     AGENT_API_KEY: str = ""
     MOCK_DELAY_MS: int = 500

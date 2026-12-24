@@ -11,9 +11,13 @@ from uuid import UUID
 import asyncpg
 from redis.exceptions import RedisError
 
+from shared.breaker import CircuitBreaker
+from shared.catalog import build_catalog
+from shared.config import Settings
 from shared.db import fetch_with_retry, fetchrow_with_retry
 from shared.keys import generate_api_key
 from shared.templates import extract_variables
+from shared.time_utils import IST_TIMEZONE_NAME, resolve_spend_range
 
 logger = logging.getLogger(__name__)
 
@@ -1341,4 +1345,238 @@ async def fetch_session_traces(
         return []
     rows = await fetch_with_retry(pool, SESSION_TRACES_SQL, clean_sid, clean_rids)
     return [_serialize_trace_row(r) for r in rows]
+
+
+async def fetch_spend_by_team(
+    pool,
+    *,
+    from_raw: str | None = None,
+    to_raw: str | None = None,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Aggregate spend (INR), tokens, and request counts per team for an IST date/datetime range."""
+    start_utc, end_utc, from_label, to_label, end_exclusive = resolve_spend_range(
+        from_raw, to_raw, now=now
+    )
+    upper_op = "<" if end_exclusive else "<="
+    sql = f"""
+    SELECT
+        COALESCE(t.name, tr.team_id::text, 'unauthenticated') AS team_name,
+        tr.team_id::text AS team_id,
+        ROUND(COALESCE(SUM(tr.cost_inr), 0)::numeric, 6)::float8 AS spend_inr,
+        COALESCE(SUM(tr.tokens_in), 0)::bigint AS tokens_in,
+        COALESCE(SUM(tr.tokens_out), 0)::bigint AS tokens_out,
+        COALESCE(SUM(tr.tokens_in + tr.tokens_out), 0)::bigint AS total_tokens,
+        COUNT(*)::int AS request_count,
+        COUNT(*) FILTER (WHERE tr.status_code >= 400)::int AS error_count
+    FROM traces tr
+    LEFT JOIN teams t ON tr.team_id = t.id
+    WHERE tr.ts >= $1 AND tr.ts {upper_op} $2
+    GROUP BY COALESCE(t.name, tr.team_id::text, 'unauthenticated'), tr.team_id
+    ORDER BY spend_inr DESC, total_tokens DESC, team_name ASC
+    """
+    rows = await fetch_with_retry(pool, sql, start_utc, end_utc)
+
+    teams: list[dict[str, Any]] = []
+    total_spend = 0.0
+    total_in = 0
+    total_out = 0
+    total_reqs = 0
+    for raw_r in rows:
+        r = dict(raw_r)
+        spend = round(float(r.get("spend_inr") or 0.0), 6)
+        tok_in = int(r.get("tokens_in") or 0)
+        tok_out = int(r.get("tokens_out") or 0)
+        tok_all = int(r.get("total_tokens") or (tok_in + tok_out))
+        reqs = int(r.get("request_count") or 0)
+        errs = int(r.get("error_count") or 0)
+        total_spend += spend
+        total_in += tok_in
+        total_out += tok_out
+        total_reqs += reqs
+        teams.append(
+            {
+                "team_name": str(r["team_name"]),
+                "team_id": str(r["team_id"]) if r.get("team_id") is not None else None,
+                "spend_inr": spend,
+                "tokens_in": tok_in,
+                "tokens_out": tok_out,
+                "total_tokens": tok_all,
+                "request_count": reqs,
+                "error_count": errs,
+            }
+        )
+
+    return {
+        "from": from_label,
+        "to": to_label,
+        "from_utc": start_utc.isoformat(),
+        "to_utc": end_utc.isoformat(),
+        "timezone": IST_TIMEZONE_NAME,
+        "total_spend_inr": round(total_spend, 6),
+        "total_tokens": total_in + total_out,
+        "total_tokens_in": total_in,
+        "total_tokens_out": total_out,
+        "request_count": total_reqs,
+        "teams": teams,
+    }
+
+
+async def fetch_filtered_traces(
+    pool,
+    *,
+    team_filter: str = "",
+    provider_filter: str = "",
+    status_filter: str = "",
+    window: str = "",
+    limit: int = 20,
+) -> list[dict[str, Any]]:
+    """Return latest traces filtered by optional team, provider, status, and window."""
+    if limit < 1 or limit > 100:
+        raise ValueError("limit must be between 1 and 100.")
+
+    clauses: list[str] = ["1=1"]
+    params: list[Any] = []
+
+    if (window or "").strip():
+        canon = normalize_window(window)
+        interval, _ = WINDOW_SPECS[canon]
+        params.append(interval)
+        clauses.append(f"tr.ts >= NOW() - ${len(params)}::interval")
+
+    clean_team = (team_filter or "").strip()
+    if clean_team:
+        if clean_team.lower() == "unauthenticated":
+            clauses.append("tr.team_id IS NULL")
+        else:
+            params.append(clean_team)
+            idx = len(params)
+            clauses.append(f"(tr.team_id::text = ${idx} OR LOWER(COALESCE(t.name, '')) = LOWER(${idx}))")
+
+    clean_provider = (provider_filter or "").strip().lower()
+    if clean_provider:
+        params.append(clean_provider)
+        clauses.append(f"LOWER(tr.provider) = ${len(params)}")
+
+    clean_status = (status_filter or "").strip().lower()
+    if clean_status:
+        if clean_status == "ok":
+            clauses.append("tr.status_code < 400")
+        elif clean_status == "error":
+            clauses.append("tr.status_code >= 400")
+        elif clean_status.isdigit():
+            params.append(int(clean_status))
+            clauses.append(f"tr.status_code = ${len(params)}")
+        else:
+            raise ValueError(f"Invalid status filter '{status_filter}'.")
+
+    params.append(int(limit))
+    limit_idx = len(params)
+    sql = f"""
+    SELECT
+        tr.request_id, tr.ts, tr.team_id, tr.key_id, tr.session_id, tr.policy,
+        tr.model_requested, tr.provider, tr.model_used, tr.status_code, tr.error_code,
+        tr.stream, tr.tokens_in, tr.tokens_out, tr.usage_estimated, tr.cost_inr,
+        tr.latency_ms, tr.ttft_ms, tr.provider_ms, tr.overhead_ms, tr.cache_hit,
+        tr.fallbacks, tr.chaos, tr.redactions, tr.schema_repaired,
+        tr.prompt_name, tr.prompt_version, tr.prompt_preview, tr.response_preview,
+        COALESCE(t.name, tr.team_id::text, 'unauthenticated') AS team_name
+    FROM traces tr
+    LEFT JOIN teams t ON tr.team_id = t.id
+    WHERE {" AND ".join(clauses)}
+    ORDER BY tr.ts DESC
+    LIMIT ${limit_idx}
+    """
+    rows = await fetch_with_retry(pool, sql, *params)
+    return [_serialize_trace_row(r) for r in rows]
+
+
+async def fetch_provider_health(
+    pool,
+    redis_client,
+    settings: Settings,
+    *,
+    window: str = "24h",
+) -> dict[str, Any]:
+    """Return Redis circuit-breaker state and Postgres trace fallback/error stats per provider."""
+    canon_window = normalize_window(window)
+    interval, _ = WINDOW_SPECS[canon_window]
+
+    catalog = build_catalog(settings)
+    models_by_provider: dict[str, list[str]] = {}
+    for entry in catalog:
+        models_by_provider.setdefault(entry.provider, []).append(entry.model_id)
+
+    per_provider_rows = await fetch_with_retry(
+        pool,
+        """
+        SELECT
+            LOWER(provider) AS provider,
+            COUNT(*)::int AS request_count,
+            COUNT(*) FILTER (WHERE status_code >= 400)::int AS error_count,
+            COALESCE(SUM(fallbacks), 0)::int AS fallback_count,
+            ROUND(COALESCE(AVG(latency_ms), 0)::numeric, 2)::float8 AS avg_latency_ms
+        FROM traces
+        WHERE ts >= NOW() - $1::interval
+          AND provider IS NOT NULL
+          AND provider <> ''
+        GROUP BY LOWER(provider)
+        ORDER BY provider ASC
+        """,
+        interval,
+    )
+    stats_map: dict[str, dict[str, Any]] = {}
+    for raw_r in per_provider_rows:
+        r = dict(raw_r)
+        pname = str(r["provider"]).lower()
+        stats_map[pname] = r
+
+    total_fb_row = await fetchrow_with_retry(
+        pool,
+        "SELECT COALESCE(SUM(fallbacks), 0)::int AS total_fallbacks FROM traces WHERE ts >= NOW() - $1::interval",
+        interval,
+    )
+    total_fallbacks = int((dict(total_fb_row) if total_fb_row is not None else {}).get("total_fallbacks") or 0)
+
+    provider_names: list[str] = []
+    for name in ("groq", "gemini", "openrouter", *sorted(models_by_provider), *sorted(stats_map)):
+        if name not in provider_names:
+            provider_names.append(name)
+
+    breaker = CircuitBreaker.from_config(redis_client) if redis_client is not None else None
+    providers_out: list[dict[str, Any]] = []
+    for pname in provider_names:
+        configured = pname in models_by_provider
+        st = stats_map.get(pname, {})
+        reqs = int(st.get("request_count") or 0)
+        errs = int(st.get("error_count") or 0)
+        err_rate = round(errs / reqs, 4) if reqs > 0 else 0.0
+        fb_count = int(st.get("fallback_count") or 0)
+        avg_lat = round(float(st.get("avg_latency_ms") or 0.0), 2)
+
+        breaker_state = "UNKNOWN"
+        if pname == "mock":
+            breaker_state = "CLOSED"
+        elif breaker is not None:
+            breaker_state = await breaker.get_state(pname)
+
+        providers_out.append(
+            {
+                "provider": pname,
+                "configured": configured,
+                "models": models_by_provider.get(pname, []),
+                "breaker_state": breaker_state,
+                "request_count": reqs,
+                "error_count": errs,
+                "error_rate": err_rate,
+                "fallback_count": fb_count,
+                "avg_latency_ms": avg_lat,
+            }
+        )
+
+    return {
+        "window": canon_window,
+        "total_fallbacks": total_fallbacks,
+        "providers": providers_out,
+    }
 

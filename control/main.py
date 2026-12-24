@@ -1,6 +1,7 @@
 """FastAPI control-plane entrypoint (off the hot path): admin login, HTMX+Chart.js dashboard, and metrics/trace APIs."""
 
 import asyncio
+from contextlib import AsyncExitStack
 import html
 import json
 import logging
@@ -11,13 +12,14 @@ from typing import Literal
 from urllib.parse import parse_qs, quote_plus
 from uuid import UUID
 
-from fastapi import FastAPI, Request, Response
+from fastapi import FastAPI, Query, Request, Response
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 import httpx
 from openai import APIError, APIStatusError
 from pydantic import BaseModel, Field, ValidationError
 from redis.exceptions import RedisError
+from starlette.routing import Route
 
 from control.agent.loop import (
     AgentConfigurationError,
@@ -30,6 +32,7 @@ from control.auth import (
     ADMIN_COOKIE_NAME,
     compute_session_cookie,
     has_valid_admin_cookie,
+    has_valid_bearer_token,
     is_admin_authenticated,
     is_https_request,
     unauthorized_json_response,
@@ -46,7 +49,10 @@ from control.queries import (
     fetch_active_key_hashes_for_team,
     fetch_dashboard_data,
     fetch_eval_run_detail,
+    fetch_filtered_traces,
+    fetch_provider_health,
     fetch_session_traces,
+    fetch_spend_by_team,
     fetch_team_detail,
     fetch_trace_detail,
     issue_team_api_key,
@@ -58,6 +64,7 @@ from control.queries import (
     revoke_team_api_key,
     update_team_settings,
 )
+from mcp_server.server import create_mcp_server
 from shared.catalog import build_catalog
 from shared.config import get_settings
 from shared.db import create_db_pool
@@ -67,16 +74,38 @@ logger = logging.getLogger(__name__)
 
 
 async def _on_control_startup(app: FastAPI) -> None:
-    """Start the background eval runner loop alongside shared httpx client."""
+    """Start the background eval runner loop, shared httpx client, and mounted MCP session manager."""
     app.state.eval_stop_event = asyncio.Event()
     app.state.eval_http_client = httpx.AsyncClient(
         timeout=httpx.Timeout(connect=5.0, read=70.0, write=10.0, pool=5.0)
     )
     app.state.eval_runner_task = asyncio.create_task(run_eval_loop(app))
 
+    # Build a fresh FastMCP + StreamableHTTPSessionManager per app startup so repeated lifespan cycles work cleanly.
+    mcp_server = create_mcp_server(
+        client_factory=lambda: httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://control.local",
+            timeout=httpx.Timeout(connect=5.0, read=30.0, write=10.0, pool=5.0),
+        )
+    )
+    mcp_http_app = mcp_server.streamable_http_app()
+    mcp_stack = AsyncExitStack()
+    await mcp_stack.enter_async_context(mcp_server.session_manager.run())
+    app.state.mcp_server = mcp_server
+    app.state.mcp_http_app = mcp_http_app
+    app.state.mcp_exit_stack = mcp_stack
+
 
 async def _on_control_shutdown(app: FastAPI) -> None:
-    """Gracefully stop background eval runner task and close its httpx client."""
+    """Gracefully stop background eval runner task, MCP session manager, and httpx clients."""
+    mcp_stack = getattr(app.state, "mcp_exit_stack", None)
+    app.state.mcp_http_app = None
+    app.state.mcp_server = None
+    app.state.mcp_exit_stack = None
+    if mcp_stack is not None:
+        await mcp_stack.aclose()
+
     stop_event = getattr(app.state, "eval_stop_event", None)
     if stop_event is not None:
         stop_event.set()
@@ -384,6 +413,94 @@ async def api_metrics(
         status_filter=status,
     )
     return JSONResponse(status_code=200, content=data)
+
+
+@app.get("/api/spend")
+async def api_spend(
+    request: Request,
+    from_raw: str = Query("", alias="from"),
+    to_raw: str = Query("", alias="to"),
+) -> Response:
+    """Read-only per-team INR spend and token breakdown for an Asia/Kolkata date range."""
+    if not is_admin_authenticated(request):
+        return unauthorized_json_response()
+
+    pool = await _get_db_pool(request)
+    try:
+        data = await fetch_spend_by_team(pool, from_raw=from_raw, to_raw=to_raw)
+    except ValueError as exc:
+        return JSONResponse(
+            status_code=400,
+            content={
+                "error": {
+                    "message": str(exc),
+                    "type": "invalid_request_error",
+                    "code": "invalid_date_range",
+                }
+            },
+        )
+    return JSONResponse(status_code=200, content=data)
+
+
+@app.get("/api/providers/health")
+async def api_providers_health(request: Request, window: str = "24h") -> Response:
+    """Read-only circuit breaker state and trace fallback/error counts per provider."""
+    if not is_admin_authenticated(request):
+        return unauthorized_json_response()
+
+    pool = await _get_db_pool(request)
+    redis_client = getattr(request.app.state, "redis", None)
+    try:
+        data = await fetch_provider_health(pool, redis_client, get_settings(), window=window)
+    except ValueError as exc:
+        return JSONResponse(
+            status_code=400,
+            content={
+                "error": {
+                    "message": str(exc),
+                    "type": "invalid_request_error",
+                    "code": "invalid_window",
+                }
+            },
+        )
+    return JSONResponse(status_code=200, content=data)
+
+
+@app.get("/api/traces")
+async def api_list_traces(
+    request: Request,
+    team: str = "",
+    provider: str = "",
+    status: str = "",
+    window: str = "",
+    limit: int = 20,
+) -> Response:
+    """Read-only recent traces listing with optional team, provider, status, and window filters."""
+    if not is_admin_authenticated(request):
+        return unauthorized_json_response()
+
+    pool = await _get_db_pool(request)
+    try:
+        traces = await fetch_filtered_traces(
+            pool,
+            team_filter=team,
+            provider_filter=provider,
+            status_filter=status,
+            window=window,
+            limit=limit,
+        )
+    except ValueError as exc:
+        return JSONResponse(
+            status_code=400,
+            content={
+                "error": {
+                    "message": str(exc),
+                    "type": "invalid_request_error",
+                    "code": "invalid_query",
+                }
+            },
+        )
+    return JSONResponse(status_code=200, content={"count": len(traces), "traces": traces})
 
 
 @app.get("/api/traces/{request_id}")
@@ -1743,4 +1860,70 @@ async def agent_chat(request: Request) -> Response:
     )
     _set_agent_cookies(resp, request, browser_cookie=browser_cookie, session_id=session_id)
     return resp
+
+
+class _BearerProtectedMCPApp:
+    """ASGI wrapper requiring Bearer ADMIN_TOKEN before delegating /mcp requests to FastMCP."""
+
+    def __init__(self, host_app: FastAPI) -> None:
+        self._app = host_app
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope.get("type") != "http":
+            return
+        req = Request(scope)
+        if not has_valid_bearer_token(req):
+            unauth = JSONResponse(
+                status_code=401,
+                headers={"WWW-Authenticate": "Bearer"},
+                content={
+                    "error": {
+                        "message": "Valid Authorization: Bearer <ADMIN_TOKEN> header required for MCP.",
+                        "type": "authentication_error",
+                        "code": "unauthorized",
+                    }
+                },
+            )
+            await unauth(scope, receive, send)
+            return
+
+        mcp_http_app = getattr(self._app.state, "mcp_http_app", None)
+        if mcp_http_app is None:
+            unavailable = JSONResponse(
+                status_code=503,
+                content={
+                    "error": {
+                        "message": "MCP server is not initialized.",
+                        "type": "server_error",
+                        "code": "mcp_not_ready",
+                    }
+                },
+            )
+            await unavailable(scope, receive, send)
+            return
+
+        clean_scope = dict(scope)
+        if clean_scope.get("path") == "/mcp/":
+            clean_scope["path"] = "/mcp"
+            clean_scope["raw_path"] = b"/mcp"
+        await mcp_http_app(clean_scope, receive, send)
+
+
+_mcp_asgi = _BearerProtectedMCPApp(app)
+app.router.routes.append(
+    Route(
+        "/mcp",
+        endpoint=_mcp_asgi,
+        methods=["GET", "POST", "DELETE", "OPTIONS"],
+        include_in_schema=False,
+    )
+)
+app.router.routes.append(
+    Route(
+        "/mcp/",
+        endpoint=_mcp_asgi,
+        methods=["GET", "POST", "DELETE", "OPTIONS"],
+        include_in_schema=False,
+    )
+)
 

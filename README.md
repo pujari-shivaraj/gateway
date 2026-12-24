@@ -78,8 +78,9 @@ All environment variables are validated centrally in [shared/config.py](file:///
 | `GEMINI_EMBED_MODEL` | `gemini-embedding-001` | Gateway | Gemini embedding model (`768` dimensions) for guardrails and cache |
 | `USD_INR_RATE` | `85.0` | Gateway, Control | USD -> INR cost conversion multiplier |
 | `EVAL_HOOKS_ENABLED` | `false` | Gateway | Enables `/api/eval/*` hooks and `X-Tomato-Chaos` header when `true` |
-| `ADMIN_TOKEN` | `""` | Control | Admin login password and `Authorization: Bearer` token for control APIs |
+| `ADMIN_TOKEN` | `""` | Control, MCP | Admin login password and `Authorization: Bearer` token for control APIs & `/mcp` |
 | `GATEWAY_URL` | `http://localhost:8000` | Control, Scripts | Base URL of gateway called by `/evals`, `/agent`, and `sdk_check.py` |
+| `CONTROL_URL` | `http://localhost:8001` | Control, MCP | Base URL of control service called by `mcp_server` in `stdio` mode |
 | `EVAL_RUNNER_KEY` | `""` | Control | Tomato `tmt_...` API key used by background eval runner loop |
 | `AGENT_API_KEY` | `""` | Control | Tomato `tmt_...` API key used by `/agent` (`AsyncOpenAI`) |
 | `MOCK_DELAY_MS` | `500` | Gateway | Deterministic delay (ms) for `MockProvider` |
@@ -136,6 +137,58 @@ Deployment is defined cleanly in [render.yaml](file:///g:/gateway/render.yaml) (
 
 ---
 
+## MCP Server (Bonus): Observability from Claude Desktop & Claude Code
+
+[mcp_server/server.py](file:///g:/gateway/mcp_server/server.py) implements a read-only **FastMCP** server over the Control API (`ADMIN_TOKEN`-authenticated; it never connects to Postgres or Redis directly) and resolves relative dates like `"yesterday"` and `"today"` in **`Asia/Kolkata`** time.
+
+### Available Read-Only Tools
+
+| Tool | Description | Control Endpoint Called |
+| --- | --- | --- |
+| `spend_by_team(date_from, date_to)` | Spend (INR), token totals, and request counts per team | `GET /api/spend?from=&to=` |
+| `top_spender(date="yesterday")` | Highest-spending team on a given IST date (`yesterday` / `today` / `YYYY-MM-DD`) | `GET /api/spend?from=&to=` |
+| `team_usage(team_name)` | Team monthly budget vs spend %, RPM limit, policy, active keys, and 24h cache hit rate | `GET /api/teams`, `GET /api/metrics` |
+| `error_rate(window="24h")` | Error rate %, error count, fallback count, and latency percentiles | `GET /api/metrics?window=` |
+| `provider_health(window="24h")` | Per-provider Redis circuit-breaker state (`CLOSED`/`OPEN`/`HALF_OPEN`) and fallback counts | `GET /api/providers/health` |
+| `recent_traces(team_name="", limit=20)` | Latest redacted request traces (`[PHONE]`, `[EMAIL]`, etc.), filtered by team | `GET /api/traces` |
+
+### Option 1 — Connect to the Live Streamable HTTP `/mcp` Endpoint (Claude Code)
+
+Add the deployed `/mcp` endpoint with your `ADMIN_TOKEN` Bearer header:
+
+```bash
+claude mcp add --transport http tomato-ai https://tomato-control.onrender.com/mcp \
+  --header "Authorization: Bearer <YOUR_ADMIN_TOKEN>"
+```
+
+### Option 2 — Connect Locally over `stdio` (Claude Desktop / Claude Code)
+
+Add this block to your Claude Desktop config (`%APPDATA%\Claude\claude_desktop_config.json` on Windows, or `~/Library/Application Support/Claude/claude_desktop_config.json` on macOS), pointing `CONTROL_URL` at either `http://localhost:8001` or `https://tomato-control.onrender.com`:
+
+```json
+{
+  "mcpServers": {
+    "tomato-ai": {
+      "command": "G:/gateway/.venv/Scripts/python.exe",
+      "args": ["-m", "mcp_server.server"],
+      "cwd": "G:/gateway",
+      "env": {
+        "CONTROL_URL": "https://tomato-control.onrender.com",
+        "ADMIN_TOKEN": "<YOUR_ADMIN_TOKEN>"
+      }
+    }
+  }
+}
+```
+
+### Example Question & Answer
+
+- **User asks:** *"Which team spent the most yesterday?"*
+- **Assistant calls:** `top_spender(date="yesterday")` → resolves yesterday in `Asia/Kolkata` and calls `GET /api/spend?from=<YYYY-MM-DD>&to=<YYYY-MM-DD>` with `Authorization: Bearer <ADMIN_TOKEN>`.
+- **Example reply:** *"refund-agent-team spent the most yesterday (`2026-12-23`, `Asia/Kolkata`): ₹42.125 across 20,000 tokens and 35 requests."*
+
+---
+
 ## Load Test Results (G2)
 
 Script: [loadtest/stream.js](file:///g:/gateway/loadtest/stream.js) (`stream: true`, `X-Tomato-Cache: off`, `policy='mock'`, `MOCK_DELAY_MS=500`, checking HTTP `200` and `data: [DONE]`).  
@@ -185,8 +238,8 @@ docker compose exec -T gateway python scripts/overhead_report.py --team <team_na
 ## Known Limitations & What Breaks First at 10x Traffic
 
 ### Known limitations & graded feature coverage
-- **Graded coverage**: Automated unit tests cover **M1** (`test_providers_and_chat.py`, `test_auth_and_hooks.py`), **M2** (`test_routing_and_resilience.py`), **M3** (`test_limits_and_budgets.py`), **M4** (`test_semantic_cache.py`), **M5** (`test_guardrails.py`), **M6** (`test_prompts.py`, `test_evals.py`), **M7** (`test_traces_worker_dashboard.py`), **M8** (`test_agent.py`), **G1** (`test_teams_admin.py`), and **G2/Engineering** (`test_loadtest_and_ci.py`, CI + k6).
-- **Explicit gaps**: **G3 (Shadow traffic)** and **Bonus features (MCP server over platform, A/B online metrics routing, Hindi PII detection)** are **not implemented** and have no code or tests.
+- **Graded coverage**: Automated unit tests cover **M1** (`test_providers_and_chat.py`, `test_auth_and_hooks.py`), **M2** (`test_routing_and_resilience.py`), **M3** (`test_limits_and_budgets.py`), **M4** (`test_semantic_cache.py`), **M5** (`test_guardrails.py`), **M6** (`test_prompts.py`, `test_evals.py`), **M7** (`test_traces_worker_dashboard.py`), **M8** (`test_agent.py`), **G1** (`test_teams_admin.py`), **G2/Engineering** (`test_loadtest_and_ci.py`, CI + k6), and **Bonus MCP Server** (`test_mcp_server.py`).
+- **Explicit gaps**: **G3 (Shadow traffic)** and remaining bonus items (**A/B online metrics routing**, **Hindi PII detection**) are **not implemented** and have no code or tests.
 - **Single-worker memory state**: Agent conversation state (`OrderedDict` max `500` sessions) and auth/prompt RAM caches assume single-worker free tier; multi-replica scale-out shares Postgres/Redis state cleanly (within the 30 s auth TTL) except `/agent` session memory would move to Redis.
 - **Buffered schema streaming**: Streaming requests with `response_format` (`json_schema`/`json_object`) buffer upstream SSE internally to validate and allow 1 repair retry before streaming chunks to the client.
 - **Integration test separation**: `test_integration_worker_and_dashboard_queries_against_postgres` is marked `integration` and skipped in CI (`pytest -q -m "not integration"`) because CI runs without Docker Compose Postgres.

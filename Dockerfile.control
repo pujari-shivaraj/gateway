@@ -16,6 +16,7 @@ RUN pip install --no-cache-dir -r requirements.txt \
 
 COPY shared/ ./shared/
 COPY control/ ./control/
+COPY mcp_server/ ./mcp_server/
 
 RUN chown -R appuser:appuser /app
 

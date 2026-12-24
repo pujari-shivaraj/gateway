@@ -36,6 +36,8 @@ services:
         sync: false
       - key: GATEWAY_URL
         value: "http://localhost:8000"
+      - key: CONTROL_URL
+        value: "http://localhost:8001"
       - key: EVAL_RUNNER_KEY
         sync: false
       - key: AGENT_API_KEY
@@ -81,6 +83,8 @@ services:
       - key: ADMIN_TOKEN
         sync: false
       - key: GATEWAY_URL
+        sync: false
+      - key: CONTROL_URL
         sync: false
       - key: EVAL_RUNNER_KEY
         sync: false
