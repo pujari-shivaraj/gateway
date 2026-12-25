@@ -76,6 +76,7 @@ logger = logging.getLogger(__name__)
 async def _on_control_startup(app: FastAPI) -> None:
     """Start the background eval runner loop, shared httpx client, and mounted MCP session manager."""
     app.state.eval_stop_event = asyncio.Event()
+    app.state.eval_wake_event = asyncio.Event()
     app.state.eval_http_client = httpx.AsyncClient(
         timeout=httpx.Timeout(connect=5.0, read=70.0, write=10.0, pool=5.0)
     )
@@ -1427,6 +1428,9 @@ async def evals_create_run_form(request: Request) -> Response:
     if created is None:
         return RedirectResponse(url="/evals?msg=Dataset+not+found", status_code=303)
 
+    wake_event = getattr(request.app.state, "eval_wake_event", None)
+    if wake_event is not None:
+        wake_event.set()
     return RedirectResponse(url=f"/evals/runs/{created['id']}", status_code=303)
 
 
@@ -1497,6 +1501,9 @@ async def api_create_eval_run(request: Request) -> Response:
                 }
             },
         )
+    wake_event = getattr(request.app.state, "eval_wake_event", None)
+    if wake_event is not None:
+        wake_event.set()
     return JSONResponse(status_code=201, content=created)
 
 

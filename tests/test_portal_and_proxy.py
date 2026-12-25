@@ -7,7 +7,7 @@ import pytest
 import respx
 
 from gateway.main import app as gateway_app
-from gateway.portal import resolve_control_url
+from gateway.portal import PROXY_TIMEOUT, resolve_control_url
 from shared.config import get_settings
 
 
@@ -177,11 +177,14 @@ async def test_gateway_proxy_returns_502_when_control_unreachable(
             mock_http.get("http://control.down/dashboard").mock(
                 side_effect=httpx.ConnectError("connection refused")
             )
+            assert PROXY_TIMEOUT.read == 70.0
             transport = httpx.ASGITransport(app=gateway_app)
             async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
                 r = await client.get("/dashboard")
                 assert r.status_code == 502
                 assert r.json()["error"]["code"] == "control_unreachable"
+                recorded_req = mock_http.calls[0].request
+                assert recorded_req.extensions.get("timeout", {}).get("read") == 70.0
 
 
 def test_resolve_control_url_onrender_fallback_and_root_architecture_exists(

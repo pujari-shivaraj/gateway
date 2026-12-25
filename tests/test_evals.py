@@ -1003,3 +1003,54 @@ async def test_eval_run_without_key_marks_failed_and_loop_claims_once(
 
     assert pool.runs[row["id"]]["status"] == "failed"
     assert pool.runs[row["id"]]["finished_at"] is not None
+
+
+@pytest.mark.asyncio
+async def test_eval_loop_uses_long_fallback_and_wakes_immediately_on_event(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """run_eval_loop defaults to 1800s idle fallback (Neon sleep) and wakes instantly via wake_event."""
+    from control.evals import POLL_INTERVAL_SECONDS
+
+    assert POLL_INTERVAL_SECONDS == 1800.0
+
+    pool = InMemoryEvalPool()
+    await seed_prompts(pool)
+    await seed_eval_dataset(pool)
+    ds_id = pool.datasets[REFUND_DECISION_DATASET]["id"]
+    monkeypatch.setenv("EVAL_RUNNER_KEY", "")
+    get_settings.cache_clear()
+
+    class _DummyApp:
+        class _State:
+            pass
+
+        def __init__(self):
+            self.state = self._State()
+
+    dummy = _DummyApp()
+    dummy.state.db_pool = pool
+    dummy.state.eval_http_client = httpx.AsyncClient()
+    dummy.state.settings = get_settings()
+    stop_event = asyncio.Event()
+    wake_event = asyncio.Event()
+
+    async def trigger_then_stop():
+        await asyncio.sleep(0.05)
+        row = await pool.fetchrow(
+            "INSERT INTO eval_runs (dataset_id, status, config) VALUES ($1, 'queued', $2::jsonb) RETURNING id",
+            ds_id,
+            json.dumps({"versions": [1], "models": ["mock"]}),
+        )
+        wake_event.set()
+        await asyncio.sleep(0.1)
+        stop_event.set()
+        return row["id"]
+
+    _loop_res, created_id = await asyncio.gather(
+        run_eval_loop(dummy, poll_interval_s=60.0, stop_event=stop_event, wake_event=wake_event),
+        trigger_then_stop(),
+    )
+    await dummy.state.eval_http_client.aclose()
+
+    assert pool.runs[created_id]["status"] == "failed"

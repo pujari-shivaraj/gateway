@@ -13,7 +13,7 @@ Routes `/v1/chat/completions` traffic across **Groq**, **Google Gemini**, and **
 | **Gateway (Data Plane + Trace Worker)** | https://gateway-b09z.onrender.com | `GET /health`, `POST /v1/chat/completions`, `POST /api/eval/team`, `GET /api/eval/providers` |
 | **Control Plane (UI, Evals, Admin, Agent)** | https://tomato-control.onrender.com | `GET /agent`, `GET /dashboard`, `GET /teams`, `GET /prompts`, `GET /evals`, `GET /health` |
 
-*(Free Render services sleep after 15 minutes of inactivity; keep-warm pings are scheduled via `cron-job.org`.)*
+*(Free Render services sleep after 15 minutes idle: `tomato-gateway` is kept warm via `cron-job.org` (`0,13,26,39,52 * * * *`, staying inside Render's `750 hrs/mo` cap and Neon's `100 CU-hrs/mo` auto-suspend), while `tomato-control` wakes transparently on demand via `gateway`'s `70 s` proxy timeout — every `/agent`, `/dashboard`, `/teams`, `/prompts`, `/evals`, and `/mcp` route also works directly under **`https://gateway-b09z.onrender.com`**.)*
 
 ---
 
@@ -145,7 +145,7 @@ Deployment is defined cleanly in [render.yaml](file:///g:/gateway/render.yaml) (
 
 1. Provision Neon Postgres (`pgvector` enabled) and Upstash Redis (`rediss://`).
 2. Deploy via Render Blueprint (`render.yaml`) and set `sync: false` secrets on both services (`DATABASE_URL`, `REDIS_URL`, provider keys, `ADMIN_TOKEN`, `EVAL_RUNNER_KEY`, `AGENT_API_KEY`), ensuring `GATEWAY_URL` on `tomato-control` points to the live gateway URL.
-3. Run `python scripts/seed.py` once against Neon, add `/health` URLs to `cron-job.org` every 10 minutes, and verify with `bash scripts/smoke.sh <GATEWAY_URL> <CONTROL_URL>`. See [docs/DEPLOY.md](file:///g:/gateway/docs/DEPLOY.md) for the full step-by-step guide.
+3. Run `python scripts/seed.py` once against Neon, add `/health` on `tomato-gateway` to `cron-job.org` (`0,13,26,39,52 * * * *`), and verify with `bash scripts/smoke.sh <GATEWAY_URL> <CONTROL_URL>`. See [docs/DEPLOY.md](file:///g:/gateway/docs/DEPLOY.md) for the full step-by-step guide.
 
 ---
 

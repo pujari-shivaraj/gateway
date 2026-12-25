@@ -17,7 +17,8 @@ from shared.pricing import cost_inr
 
 logger = logging.getLogger("tomato.evals")
 
-POLL_INTERVAL_SECONDS = 5.0
+# Long 30-min fallback lets Neon auto-suspend when idle; POST /evals/runs wakes eval_wake_event immediately.
+POLL_INTERVAL_SECONDS = 1800.0
 EVAL_CONCURRENCY = 2
 DEFAULT_PROVIDER_PACE_SECONDS = 2.2
 
@@ -429,27 +430,67 @@ async def process_one_queued_run(
     return run["id"]
 
 
+async def _wait_for_stop_or_wake(
+    stop_event: asyncio.Event,
+    wake_event: asyncio.Event | None,
+    timeout_s: float,
+) -> None:
+    """Wait until stop_event, wake_event, or timeout_s expires without leaking pending tasks."""
+    if wake_event is None:
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=timeout_s)
+        except TimeoutError:
+            return
+        return
+
+    stop_task = asyncio.create_task(stop_event.wait())
+    wake_task = asyncio.create_task(wake_event.wait())
+    try:
+        _done, pending = await asyncio.wait(
+            {stop_task, wake_task},
+            timeout=timeout_s,
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+    except asyncio.CancelledError:
+        for task in (stop_task, wake_task):
+            task.cancel()
+        await asyncio.gather(stop_task, wake_task, return_exceptions=True)
+        raise
+
+
 async def run_eval_loop(
     app,
     *,
     poll_interval_s: float = POLL_INTERVAL_SECONDS,
     stop_event: asyncio.Event | None = None,
+    wake_event: asyncio.Event | None = None,
 ) -> None:
-    """Background loop claiming queued eval runs every 5 s while control app is running."""
+    """Background loop claiming queued eval runs on wakeup (plus infrequent fallback poll)."""
     event = stop_event or getattr(app.state, "eval_stop_event", None) or asyncio.Event()
+    wake = wake_event or getattr(app.state, "eval_wake_event", None)
     while not event.is_set():
         pool = getattr(app.state, "db_pool", None)
         http_client = getattr(app.state, "eval_http_client", None)
         settings = getattr(app.state, "settings", None) or get_settings()
+        if wake is not None:
+            wake.clear()
         if pool is not None and http_client is not None:
             try:
-                await process_one_queued_run(pool, http_client=http_client, settings=settings)
+                while not event.is_set():
+                    processed = await process_one_queued_run(
+                        pool,
+                        http_client=http_client,
+                        settings=settings,
+                    )
+                    if processed is None:
+                        break
             except (asyncpg.UndefinedTableError, AttributeError, NotImplementedError):
                 # Test stubs (e.g. FakePool without eval tables) or pre-migration boot safely sleep.
                 pass
             except Exception as exc:  # noqa: BLE001
                 logger.warning("Eval runner poll skipped (%s)", type(exc).__name__)
-        try:
-            await asyncio.wait_for(event.wait(), timeout=poll_interval_s)
-        except TimeoutError:
-            continue
+        await _wait_for_stop_or_wake(event, wake, poll_interval_s)

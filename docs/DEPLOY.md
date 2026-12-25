@@ -59,23 +59,22 @@ Paste these secret / environment-specific values when Render asks (or under **Se
 
 ---
 
-## 5. Keep Free Services Warm with `cron-job.org`
+## 5. Keep Free Tier Alive Without Exceeding Monthly Quotas
 
-Render free web services spin down after 15 minutes without inbound HTTP traffic (causing ~30–50 s cold starts). Keep both awake with a free cron ping every 10 minutes:
+Render free web services grant **`750` shared instance-hours/month per workspace** and spin down after `15` minutes idle; Neon free grants **`100` CU-hours/month** (`5`-minute auto-suspend); Upstash grants **`500,000` commands/month**.
+
+Keep **`tomato-gateway`** warm 24/7 while letting **`tomato-control`** and **Neon** sleep cleanly between visits:
 
 1. Sign in to [cron-job.org](https://cron-job.org/) and click **Create cronjob**.
-2. **Job 1 (Gateway):**
+2. **One Keep-Warm Job (Gateway only):**
    - **Title:** `Tomato Gateway Keep-Warm`
    - **URL:** `https://<your-tomato-gateway>.onrender.com/health`
-   - **Schedule:** Every **10 minutes** (`*/10 * * * *`)
+   - **Schedule:** **Custom** → Minutes **`0, 13, 26, 39, 52`** (`*/13 * * * *`)
    - **Request method:** `GET`
-3. **Job 2 (Control):**
-   - **Title:** `Tomato Control Keep-Warm`
-   - **URL:** `https://<your-tomato-control>.onrender.com/health`
-   - **Schedule:** Every **10 minutes** (`*/10 * * * *`)
-   - **Request method:** `GET`
-
-*(Two `/health` pings every 10 minutes use ~288 Redis `PING` commands/day — ~8,640/month, well under Upstash's 500,000/month free limit.)*
+3. Why this stays safe through month-end:
+   - **Render:** `1` always-warm service uses `<= 744 hrs/mo` (`< 750` workspace cap), while `tomato-control` sleeps until clicked (`0` idle hours; gateway waits up to `70 s` for control cold starts). Delete any other unused services on the workspace.
+   - **Neon:** Every ping gap is `8–13` minutes (`> 5 min` Neon suspend), so Neon auto-sleeps between pings (`~77 CU-hours/mo` at `0.25 CU`), and `eval_loop` waits for instant `asyncio.Event` wakeups rather than polling Postgres every `5 s`.
+   - **Upstash:** ~`3.3K` health `PING`s/mo + `~89K` idle `worker` `XREADGROUP BLOCK 30000` calls/mo fits easily under `500K/mo`.
 
 ---
 

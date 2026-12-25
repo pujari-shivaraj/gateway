@@ -19,6 +19,9 @@ logger = logging.getLogger(__name__)
 TEMPLATES_DIR = Path(__file__).resolve().parent / "templates"
 templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
 
+# Wait up to 70s for Render's sleeping control container to wake up on demand.
+PROXY_TIMEOUT = httpx.Timeout(connect=5.0, read=70.0, write=10.0, pool=5.0)
+
 PROXY_METHODS = ["GET", "POST", "PATCH", "PUT", "DELETE", "OPTIONS", "HEAD"]
 HOP_BY_HOP_HEADERS = frozenset(
     {
@@ -175,7 +178,7 @@ async def _proxy_to_control(request: Request) -> Response:
     client: httpx.AsyncClient | None = getattr(request.app.state, "http_client", None)
     owns_client = client is None
     if client is None:
-        client = httpx.AsyncClient(timeout=httpx.Timeout(connect=5.0, read=60.0, write=10.0, pool=5.0))
+        client = httpx.AsyncClient(timeout=PROXY_TIMEOUT)
 
     try:
         upstream_req = client.build_request(
@@ -183,6 +186,7 @@ async def _proxy_to_control(request: Request) -> Response:
             url=target_url,
             headers=fwd_headers,
             content=body,
+            extensions={"timeout": PROXY_TIMEOUT.as_dict()},
         )
         upstream_resp = await client.send(upstream_req, stream=True, follow_redirects=False)
     except httpx.HTTPError as exc:
