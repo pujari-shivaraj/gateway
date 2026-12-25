@@ -37,7 +37,7 @@ services:
       - key: GATEWAY_URL
         value: "http://localhost:8000"
       - key: CONTROL_URL
-        value: "http://localhost:8001"
+        value: "https://tomato-control.onrender.com"
       - key: EVAL_RUNNER_KEY
         sync: false
       - key: AGENT_API_KEY

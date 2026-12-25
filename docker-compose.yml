@@ -35,6 +35,7 @@ services:
       PORT: "8000"
       DATABASE_URL: postgresql://postgres:postgres@postgres:5432/tomato
       REDIS_URL: redis://redis:6379/0
+      CONTROL_URL: http://control:8001
     ports:
       - "8000:8000"
     depends_on:

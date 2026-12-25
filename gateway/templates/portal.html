@@ -1,0 +1,763 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="theme-color" content="#f6f7f9" />
+  <title>Tomato AI Platform — LLM Gateway</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+  <style>
+    :root {
+      --bg: #f6f7f9;
+      --surface: #ffffff;
+      --surface-alt: #f8fafc;
+      --code-bg: #0f172a;
+      --code-fg: #f8fafc;
+      --border: #e2e8f0;
+      --border-strong: #cbd5e1;
+      --text: #0f172a;
+      --muted: #475569;
+      --accent: #dc2626;
+      --accent-hover: #b91c1c;
+      --ok-bg: #ecfdf5;
+      --ok-border: #a7f3d0;
+      --ok-fg: #065f46;
+      --ok-dot: #10b981;
+      --warn-bg: #fffbeb;
+      --warn-border: #fde68a;
+      --warn-fg: #92400e;
+      --radius: 10px;
+    }
+    *, *::before, *::after { box-sizing: border-box; }
+    html {
+      touch-action: manipulation;
+      -webkit-text-size-adjust: 100%;
+    }
+    body {
+      margin: 0;
+      font-family: "Inter", system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+      overflow-x: hidden;
+    }
+    code, pre, .mono {
+      font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-variant-numeric: tabular-nums;
+    }
+    .skip-link {
+      position: absolute;
+      left: -9999px;
+      top: 0;
+      background: var(--code-bg);
+      color: #ffffff;
+      padding: 0.5rem 0.85rem;
+      border-radius: 6px;
+      font-size: 0.85rem;
+      font-weight: 600;
+      z-index: 50;
+      text-decoration: none;
+    }
+    .skip-link:focus {
+      left: 0.75rem;
+      top: 0.75rem;
+    }
+    a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+    header.topbar {
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+      position: sticky;
+      top: 0;
+      z-index: 20;
+    }
+    .topbar-inner {
+      max-width: 1120px;
+      margin: 0 auto;
+      padding: 0.75rem 1.25rem;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.75rem 1.25rem;
+      flex-wrap: wrap;
+    }
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.6rem;
+      text-decoration: none;
+      color: var(--text);
+      font-weight: 700;
+      font-size: 0.98rem;
+      min-width: 0;
+    }
+    .brand-mark {
+      width: 28px;
+      height: 28px;
+      border-radius: 7px;
+      background: var(--accent);
+      color: #ffffff;
+      display: grid;
+      place-items: center;
+      font-size: 0.85rem;
+      font-weight: 700;
+      flex-shrink: 0;
+    }
+    nav.nav-links {
+      display: flex;
+      align-items: center;
+      gap: 0.25rem;
+      flex-wrap: wrap;
+    }
+    nav.nav-links a {
+      text-decoration: none;
+      color: var(--muted);
+      font-size: 0.86rem;
+      font-weight: 500;
+      padding: 0.4rem 0.7rem;
+      border-radius: 7px;
+      transition: background-color 0.15s ease, color 0.15s ease;
+    }
+    nav.nav-links a:hover {
+      background: var(--bg);
+      color: var(--text);
+    }
+    nav.nav-links a.nav-cta {
+      background: var(--accent);
+      color: #ffffff;
+      font-weight: 600;
+      margin-left: 0.25rem;
+    }
+    nav.nav-links a.nav-cta:hover {
+      background: var(--accent-hover);
+      color: #ffffff;
+    }
+    main.shell {
+      max-width: 1120px;
+      margin: 0 auto;
+      padding: 1.5rem 1.25rem 2.5rem;
+      display: flex;
+      flex-direction: column;
+      gap: 1.25rem;
+    }
+    .hero-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 1.5rem;
+      display: flex;
+      flex-direction: column;
+      gap: 1rem;
+    }
+    .status-strip {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.5rem;
+    }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.4rem;
+      padding: 0.22rem 0.65rem;
+      border-radius: 999px;
+      font-size: 0.75rem;
+      font-weight: 600;
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      color: var(--muted);
+    }
+    .pill.ok {
+      background: var(--ok-bg);
+      border-color: var(--ok-border);
+      color: var(--ok-fg);
+    }
+    .pill.warn {
+      background: var(--warn-bg);
+      border-color: var(--warn-border);
+      color: var(--warn-fg);
+    }
+    .dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--ok-dot);
+      flex-shrink: 0;
+    }
+    .pill.warn .dot { background: #f59e0b; }
+    h1 {
+      margin: 0;
+      font-size: 1.65rem;
+      line-height: 1.22;
+      letter-spacing: -0.02em;
+      text-wrap: balance;
+    }
+    .hero-desc {
+      margin: 0;
+      color: var(--muted);
+      font-size: 0.95rem;
+      max-width: 66ch;
+    }
+    .demo-grid {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 0.85rem;
+    }
+    @media (max-width: 960px) {
+      .demo-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
+    @media (max-width: 540px) {
+      .demo-grid { grid-template-columns: 1fr; }
+    }
+    .demo-card {
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      gap: 0.5rem;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 1rem 1.1rem;
+      text-decoration: none;
+      color: var(--text);
+      min-width: 0;
+      transition: border-color 0.15s ease, transform 0.15s ease;
+    }
+    .demo-card:hover {
+      border-color: var(--accent);
+      transform: translateY(-1px);
+    }
+    .demo-card.featured {
+      border-color: #fca5a5;
+      background: #fffafa;
+    }
+    .card-kicker {
+      font-size: 0.72rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--accent);
+    }
+    .demo-card h2 {
+      margin: 0.25rem 0 0.25rem;
+      font-size: 0.98rem;
+      line-height: 1.3;
+    }
+    .demo-card p {
+      margin: 0;
+      font-size: 0.82rem;
+      color: var(--muted);
+    }
+    .card-arrow {
+      font-size: 0.78rem;
+      font-weight: 600;
+      color: var(--accent);
+    }
+    .work-grid {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+      gap: 1.25rem;
+      align-items: start;
+    }
+    @media (max-width: 880px) {
+      .work-grid { grid-template-columns: 1fr; }
+    }
+    .panel {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 1.25rem;
+      min-width: 0;
+    }
+    .panel-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.75rem;
+      margin-bottom: 0.9rem;
+      flex-wrap: wrap;
+    }
+    .panel-head h2 {
+      margin: 0;
+      font-size: 1rem;
+      text-wrap: balance;
+    }
+    .field {
+      display: flex;
+      flex-direction: column;
+      gap: 0.3rem;
+      margin-bottom: 0.8rem;
+      min-width: 0;
+    }
+    .field label {
+      font-size: 0.78rem;
+      font-weight: 600;
+      color: var(--muted);
+    }
+    .key-row {
+      display: flex;
+      gap: 0.5rem;
+      align-items: stretch;
+      min-width: 0;
+    }
+    .key-row input { flex: 1; min-width: 0; }
+    @media (max-width: 500px) {
+      .key-row { flex-direction: column; }
+    }
+    input[type="text"], input[type="password"], select {
+      width: 100%;
+      padding: 0.52rem 0.7rem;
+      border: 1px solid var(--border-strong);
+      border-radius: 7px;
+      font-size: 0.85rem;
+      font-family: inherit;
+      background: var(--surface);
+      color: var(--text);
+    }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 0.35rem;
+      padding: 0.52rem 0.9rem;
+      border-radius: 7px;
+      font-size: 0.84rem;
+      font-weight: 600;
+      font-family: inherit;
+      border: 1px solid var(--border-strong);
+      background: var(--surface);
+      color: var(--text);
+      cursor: pointer;
+      white-space: nowrap;
+      transition: background-color 0.15s ease, border-color 0.15s ease;
+    }
+    .btn:hover:not(:disabled) { background: var(--surface-alt); }
+    .btn.primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #ffffff;
+    }
+    .btn.primary:hover:not(:disabled) {
+      background: var(--accent-hover);
+      border-color: var(--accent-hover);
+    }
+    .btn:disabled { opacity: 0.65; cursor: not-allowed; }
+    .test-result {
+      margin-top: 0.85rem;
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 0.85rem;
+      font-size: 0.84rem;
+    }
+    .hidden { display: none; }
+    .hdr-chips {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.4rem;
+      margin-top: 0.55rem;
+    }
+    .tabs {
+      display: flex;
+      gap: 0.3rem;
+      flex-wrap: wrap;
+    }
+    .tab-btn {
+      padding: 0.3rem 0.65rem;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      background: var(--surface-alt);
+      color: var(--muted);
+      font-size: 0.78rem;
+      font-weight: 600;
+      font-family: inherit;
+      cursor: pointer;
+      transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+    }
+    .tab-btn[aria-selected="true"] {
+      background: var(--code-bg);
+      color: #ffffff;
+      border-color: var(--code-bg);
+    }
+    .code-wrap {
+      position: relative;
+      min-width: 0;
+    }
+    pre.code-box {
+      margin: 0;
+      background: var(--code-bg);
+      color: var(--code-fg);
+      border-radius: 8px;
+      padding: 0.9rem 1rem;
+      font-size: 0.78rem;
+      line-height: 1.55;
+      overflow-x: auto;
+      white-space: pre;
+    }
+    .copy-btn {
+      margin-top: 0.65rem;
+    }
+    .foot-bar {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 0.5rem 1rem;
+      padding: 0.85rem 1.1rem;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      font-size: 0.8rem;
+      color: var(--muted);
+    }
+    .foot-bar code { color: var(--text); font-weight: 500; }
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after {
+        transition: none !important;
+        scroll-behavior: auto !important;
+      }
+    }
+  </style>
+</head>
+<body>
+  <a class="skip-link" href="#main-content">Skip to main content</a>
+
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="/">
+        <span class="brand-mark" aria-hidden="true">T</span>
+        <span>Tomato AI Platform</span>
+      </a>
+      <nav class="nav-links" aria-label="Platform navigation">
+        <a href="/agent" class="nav-cta">Refund Agent Demo</a>
+        <a href="/dashboard">Dashboard</a>
+        <a href="/teams">Teams</a>
+        <a href="/prompts">Prompts</a>
+        <a href="/evals">Evals</a>
+        <a href="/health">Health</a>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main-content" class="shell">
+    <section class="hero-card" aria-label="Gateway overview">
+      <div class="status-strip">
+        <span class="pill {{ 'ok' if health.status == 'ok' else 'warn' }}">
+          <span class="dot" aria-hidden="true"></span>
+          Gateway {{ "Operational" if health.status == "ok" else "Degraded" }}
+        </span>
+        <span class="pill">Postgres: <strong class="mono">{{ health.postgres }}</strong></span>
+        <span class="pill">Redis: <strong class="mono">{{ health.redis }}</strong></span>
+        <span class="pill">
+          Providers:
+          <strong class="mono">
+            {%- for p in providers -%}
+              {{ p.name }}{% if not loop.last %} &middot; {% endif %}
+            {%- else -%}
+              none
+            {%- endfor -%}
+          </strong>
+        </span>
+        <span class="pill {{ 'ok' if eval_hooks_enabled else '' }}">
+          Eval Hooks: <strong class="mono">{{ "ON" if eval_hooks_enabled else "OFF" }}</strong>
+        </span>
+      </div>
+
+      <h1>OpenAI-Compatible LLM Gateway &amp; Control Platform</h1>
+      <p class="hero-desc">
+        One <span class="mono">POST /v1/chat/completions</span> endpoint across Groq, Gemini, and OpenRouter with
+        circuit-breaker fallbacks, RPM/INR budgets, PII &amp; topic guardrails,
+        <span class="mono">pgvector</span> semantic caching, async traces, and a live refund agent.
+      </p>
+    </section>
+
+    <section class="demo-grid" aria-label="Demo workspaces">
+      <a class="demo-card featured" href="/agent">
+        <div>
+          <div class="card-kicker">Public Demo &middot; No Login</div>
+          <h2>Refund Resolution Agent</h2>
+          <p>Chat with the order support agent and inspect live Gateway trace cards side by side.</p>
+        </div>
+        <span class="card-arrow">Open Agent &rarr;</span>
+      </a>
+
+      <a class="demo-card" href="/dashboard">
+        <div>
+          <div class="card-kicker">Admin &middot; Observability</div>
+          <h2>Latency &amp; Spend Dashboard</h2>
+          <p>Track p50/p95 latency, gateway overhead, team spend, cache hit rate, and redacted traces.</p>
+        </div>
+        <span class="card-arrow">Open Dashboard &rarr;</span>
+      </a>
+
+      <a class="demo-card" href="/teams">
+        <div>
+          <div class="card-kicker">Admin &middot; FinOps</div>
+          <h2>Teams, Keys &amp; Policies</h2>
+          <p>Issue <span class="mono">tmt_</span> keys, tune RPM &amp; monthly INR caps, and switch routing policies.</p>
+        </div>
+        <span class="card-arrow">Open Teams &rarr;</span>
+      </a>
+
+      <a class="demo-card" href="/evals">
+        <div>
+          <div class="card-kicker">Admin &middot; Quality</div>
+          <h2>Prompt Registry &amp; Evals</h2>
+          <p>Compare v1 vs v2 accuracy, latency, and cost across models and promote with zero deploy.</p>
+        </div>
+        <span class="card-arrow">Open Evals &rarr;</span>
+      </a>
+    </section>
+
+    <section class="work-grid" aria-label="Interactive API test and quickstart">
+      <article class="panel">
+        <div class="panel-head">
+          <h2>Live Gateway Tester</h2>
+          <span class="mono" style="font-size:0.78rem;color:var(--muted);">POST /v1/chat/completions</span>
+        </div>
+
+        <div class="field">
+          <label for="pg-key">Bearer API Key (<span class="mono">tmt_…</span>)</label>
+          <div class="key-row">
+            <input
+              id="pg-key"
+              name="api_key"
+              type="password"
+              autocomplete="off"
+              spellcheck="false"
+              placeholder="Paste tmt_… key…"
+            />
+            {% if eval_hooks_enabled %}
+            <button type="button" class="btn" id="pg-eval-btn" onclick="mintEvalKey()">Create Temp Eval Key</button>
+            {% endif %}
+          </div>
+        </div>
+
+        <div class="field">
+          <label for="pg-chaos">Chaos Injection (Fallback Test)</label>
+          <select id="pg-chaos" name="chaos_provider">
+            <option value="">None (use team policy routing)</option>
+            <option value="groq">X-Tomato-Chaos: fail-provider=groq</option>
+            <option value="gemini">X-Tomato-Chaos: fail-provider=gemini</option>
+            <option value="openrouter">X-Tomato-Chaos: fail-provider=openrouter</option>
+          </select>
+        </div>
+
+        <div class="field">
+          <label for="pg-msg">Prompt (<span class="mono">model: "auto"</span>)</label>
+          <input
+            id="pg-msg"
+            name="prompt_message"
+            type="text"
+            autocomplete="off"
+            value="Reply with one short sentence confirming the gateway works."
+          />
+        </div>
+
+        <button type="button" class="btn primary" id="pg-send-btn" onclick="sendPlayground()">
+          Send Chat Completion
+        </button>
+
+        <div id="pg-out" class="test-result hidden" aria-live="polite">
+          <div id="pg-status" class="mono" style="font-weight:600;margin-bottom:0.35rem;"></div>
+          <div id="pg-reply" style="white-space:pre-wrap;word-break:break-word;"></div>
+          <div id="pg-headers" class="hdr-chips"></div>
+        </div>
+      </article>
+
+      <article class="panel">
+        <div class="panel-head">
+          <h2>Quickstart Snippets</h2>
+          <div class="tabs" role="tablist" aria-label="SDK and CLI examples">
+            <button class="tab-btn" type="button" role="tab" aria-selected="true" aria-controls="tab-curl" onclick="showTab('curl', this)">curl + Chaos</button>
+            <button class="tab-btn" type="button" role="tab" aria-selected="false" aria-controls="tab-python" onclick="showTab('python', this)">OpenAI SDK</button>
+            <button class="tab-btn" type="button" role="tab" aria-selected="false" aria-controls="tab-mcp" onclick="showTab('mcp', this)">MCP</button>
+          </div>
+        </div>
+
+        <div class="code-wrap">
+          <pre id="tab-curl" role="tabpanel" class="code-box">curl -s -X POST {{ gateway_origin }}/api/eval/team \
+  -H "Content-Type: application/json" -d '{"rpm": 30}'
+
+curl -s -X POST {{ gateway_origin }}/v1/chat/completions \
+  -H "Authorization: Bearer &lt;YOUR_TMT_KEY&gt;" \
+  -H "X-Tomato-Chaos: fail-provider=groq" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"auto","stream":true,"messages":[{"role":"user","content":"Hi"}]}'</pre>
+
+          <pre id="tab-python" role="tabpanel" class="code-box hidden">from openai import OpenAI
+
+client = OpenAI(
+    base_url="{{ gateway_origin }}/v1",
+    api_key="&lt;YOUR_TMT_KEY&gt;",
+)
+
+resp = client.chat.completions.create(
+    model="auto",
+    messages=[{"role": "user", "content": "Explain circuit breakers in 1 line."}],
+)
+print(resp.choices[0].message.content)</pre>
+
+          <pre id="tab-mcp" role="tabpanel" class="code-box hidden">claude mcp add --transport http tomato-ai {{ gateway_origin }}/mcp \
+  --header "Authorization: Bearer &lt;YOUR_ADMIN_TOKEN&gt;"
+
+# Example prompt in Claude:
+# "Which team spent the most yesterday?"</pre>
+        </div>
+
+        <button type="button" class="btn copy-btn" id="copy-snippet-btn" onclick="copyActiveSnippet()">
+          Copy Snippet
+        </button>
+      </article>
+    </section>
+
+    <footer class="foot-bar">
+      <span>OpenAI Base URL: <code class="mono">{{ gateway_origin }}/v1</code></span>
+      <span>MCP Streamable HTTP: <code class="mono">{{ gateway_origin }}/mcp</code></span>
+      <span>50-VU Local p95 Overhead: <strong class="mono">44.24 ms</strong></span>
+    </footer>
+  </main>
+
+  <script>
+    var activeTabId = "curl";
+
+    function showTab(name, btn) {
+      activeTabId = name;
+      ["curl", "python", "mcp"].forEach(function (id) {
+        var panel = document.getElementById("tab-" + id);
+        if (panel) panel.classList.toggle("hidden", id !== name);
+      });
+      document.querySelectorAll('[role="tab"]').forEach(function (b) {
+        b.setAttribute("aria-selected", b === btn ? "true" : "false");
+      });
+    }
+
+    async function copyActiveSnippet() {
+      var pre = document.getElementById("tab-" + activeTabId);
+      var btn = document.getElementById("copy-snippet-btn");
+      if (!pre || !navigator.clipboard) return;
+      try {
+        await navigator.clipboard.writeText(pre.textContent || "");
+        btn.textContent = "Copied";
+        setTimeout(function () { btn.textContent = "Copy Snippet"; }, 1400);
+      } catch (_err) {
+        btn.textContent = "Copy Failed";
+      }
+    }
+
+    {% if eval_hooks_enabled %}
+    async function mintEvalKey() {
+      var btn = document.getElementById("pg-eval-btn");
+      var out = document.getElementById("pg-out");
+      var st = document.getElementById("pg-status");
+      btn.disabled = true;
+      btn.textContent = "Creating…";
+      try {
+        var resp = await fetch("/api/eval/team", {
+          method: "POST",
+          headers: {"Content-Type": "application/json"},
+          body: JSON.stringify({})
+        });
+        var data = await resp.json();
+        out.classList.remove("hidden");
+        if (resp.ok && data.api_key) {
+          document.getElementById("pg-key").value = data.api_key;
+          st.textContent = "Provisioned eval key (" + data.api_key.slice(0, 10) + "…) — ready to send.";
+          document.getElementById("pg-reply").textContent = "";
+          document.getElementById("pg-headers").innerHTML = "";
+        } else {
+          st.textContent = "HTTP " + resp.status + ": " + JSON.stringify(data);
+        }
+      } catch (err) {
+        out.classList.remove("hidden");
+        st.textContent = "Error: " + err.message;
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Create Temp Eval Key";
+      }
+    }
+    {% endif %}
+
+    async function sendPlayground() {
+      var key = (document.getElementById("pg-key").value || "").trim();
+      var msg = (document.getElementById("pg-msg").value || "").trim();
+      var chaos = document.getElementById("pg-chaos").value;
+      var out = document.getElementById("pg-out");
+      var st = document.getElementById("pg-status");
+      var replyEl = document.getElementById("pg-reply");
+      var hdrEl = document.getElementById("pg-headers");
+      var btn = document.getElementById("pg-send-btn");
+
+      out.classList.remove("hidden");
+      hdrEl.innerHTML = "";
+      if (!key) {
+        st.textContent = "Enter a tmt_… Bearer API key{% if eval_hooks_enabled %} (or click Create Temp Eval Key){% endif %} first.";
+        replyEl.textContent = "";
+        document.getElementById("pg-key").focus();
+        return;
+      }
+      if (!msg) {
+        st.textContent = "Enter a prompt before sending.";
+        document.getElementById("pg-msg").focus();
+        return;
+      }
+
+      btn.disabled = true;
+      btn.textContent = "Sending…";
+      st.textContent = "Calling POST /v1/chat/completions…";
+      replyEl.textContent = "";
+
+      var headers = {
+        "Authorization": "Bearer " + key,
+        "Content-Type": "application/json"
+      };
+      if (chaos) {
+        headers["X-Tomato-Chaos"] = "fail-provider=" + chaos;
+      }
+
+      try {
+        var resp = await fetch("/v1/chat/completions", {
+          method: "POST",
+          headers: headers,
+          body: JSON.stringify({
+            model: "auto",
+            messages: [{role: "user", content: msg}]
+          })
+        });
+        var data = await resp.json();
+        st.textContent = "HTTP " + resp.status;
+        if (resp.ok && data.choices && data.choices[0] && data.choices[0].message) {
+          replyEl.textContent = data.choices[0].message.content || "";
+        } else {
+          replyEl.textContent = JSON.stringify(data, null, 2);
+        }
+
+        [
+          ["Provider", resp.headers.get("X-Tomato-Provider")],
+          ["Model", resp.headers.get("X-Tomato-Model")],
+          ["Fallbacks", resp.headers.get("X-Tomato-Fallbacks")],
+          ["Cache", resp.headers.get("X-Tomato-Cache")],
+          ["Cost INR", resp.headers.get("X-Tomato-Cost-INR")],
+          ["Latency ms", resp.headers.get("X-Tomato-Latency-Ms")]
+        ].forEach(function (pair) {
+          if (pair[1] !== null && pair[1] !== "") {
+            var span = document.createElement("span");
+            span.className = "pill mono";
+            span.textContent = pair[0] + ": " + pair[1];
+            hdrEl.appendChild(span);
+          }
+        });
+      } catch (err) {
+        st.textContent = "Request failed: " + err.message;
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Send Chat Completion";
+      }
+    }
+  </script>
+</body>
+</html>

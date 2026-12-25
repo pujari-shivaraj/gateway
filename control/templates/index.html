@@ -4,24 +4,150 @@
 
 {% block title %}Tomato AI Platform — Control Plane{% endblock %}
 
+{% block extra_head %}
+<style>
+  .hub-hero {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: center;
+    gap: 1rem;
+  }
+  .hub-hero h1 {
+    margin: 0.35rem 0 0.45rem;
+    font-size: 1.55rem;
+    line-height: 1.25;
+  }
+  .hub-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.6rem;
+    margin-top: 0.85rem;
+  }
+  .hub-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
+    gap: 0.9rem;
+    margin-bottom: 1.15rem;
+  }
+  .hub-card {
+    display: block;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 1rem 1.15rem;
+    text-decoration: none;
+    color: var(--text);
+    transition: border-color 0.15s, transform 0.15s;
+  }
+  .hub-card:hover {
+    border-color: var(--tomato-accent);
+    transform: translateY(-1px);
+  }
+  .hub-kicker {
+    font-size: 0.72rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--tomato-accent);
+    margin-bottom: 0.25rem;
+  }
+  .hub-card h2 {
+    margin: 0 0 0.3rem;
+    font-size: 1rem;
+  }
+  .hub-card p {
+    margin: 0;
+    font-size: 0.84rem;
+    color: var(--muted);
+  }
+  .status-strip {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.45rem;
+    align-items: center;
+  }
+</style>
+{% endblock %}
+
 {% block header_actions %}
-<a role="button" class="outline compact" href="/login">Sign In</a>
+<a role="button" class="outline compact" href="/login">Admin Sign In</a>
 {% endblock %}
 
 {% block content %}
 <article class="panel">
-  <h1>Tomato AI Platform — Control Plane</h1>
-  <p>Service <code>{{ service }}</code> is running.</p>
-  <p>
-    Health endpoint: <a href="/health"><code>GET /health</code></a>
-  </p>
-  <p>
-    Sections:
-    <a href="/dashboard"><code>GET /dashboard</code></a> &middot;
-    <a href="/teams"><code>GET /teams</code></a> &middot;
-    <a href="/prompts"><code>GET /prompts</code></a> &middot;
-    <a href="/evals"><code>GET /evals</code></a> &middot;
-    <a href="/agent"><code>GET /agent</code></a>
-  </p>
+  <div class="hub-hero">
+    <div>
+      <div class="status-strip">
+        <span class="pill ok" id="ctrl-status-pill">Service: <strong class="mono">{{ service }}</strong></span>
+        <span class="pill" id="ctrl-pg-pill">Postgres: checking&hellip;</span>
+        <span class="pill" id="ctrl-redis-pill">Redis: checking&hellip;</span>
+      </div>
+      <h1>Tomato AI Platform — Control &amp; Operations Hub</h1>
+      <p class="muted" style="margin:0;max-width:65ch;">
+        Central control plane for Tomato teams, API keys, INR budgets, prompt versioning, evaluation runs,
+        async Postgres traces, Read-only MCP tools (<span class="mono">/mcp</span>), and the customer Refund Agent.
+      </p>
+      <div class="hub-actions">
+        <a role="button" class="compact" href="/agent" style="background:var(--tomato-accent);border-color:var(--tomato-accent);">Launch Public Refund Agent</a>
+        <a role="button" class="outline compact" href="/dashboard">Open Dashboard (Admin)</a>
+        <a role="button" class="outline secondary compact" href="/health">GET /health</a>
+      </div>
+    </div>
+  </div>
 </article>
+
+<section class="hub-grid" aria-label="Control Plane Sections">
+  <a class="hub-card" href="/agent">
+    <div class="hub-kicker">Public Demo &middot; M8</div>
+    <h2>Refund Resolution Agent</h2>
+    <p>Interactive support chat backed by mock orders &amp; tool calls through the Gateway, with live trace inspection.</p>
+  </a>
+  <a class="hub-card" href="/dashboard">
+    <div class="hub-kicker">Admin &middot; M7</div>
+    <h2>Observability Dashboard</h2>
+    <p>p50/p95 latency &amp; gateway overhead, error rates, team spend Chart.js graphs, and redacted trace logs.</p>
+  </a>
+  <a class="hub-card" href="/teams">
+    <div class="hub-kicker">Admin &middot; G1 / M3</div>
+    <h2>Teams, Keys &amp; Budgets</h2>
+    <p>Provision <span class="mono">tmt_</span> API keys, set routing policies, RPM caps, monthly INR limits, and cache rules.</p>
+  </a>
+  <a class="hub-card" href="/prompts">
+    <div class="hub-kicker">Admin &middot; M6</div>
+    <h2>Prompt Registry</h2>
+    <p>Author <span class="mono">{{ '{{variables}}' }}</span> templates, inspect line diffs, and promote versions with zero redeploy.</p>
+  </a>
+  <a class="hub-card" href="/evals">
+    <div class="hub-kicker">Admin &middot; M6</div>
+    <h2>Prompt Evals Matrix</h2>
+    <p>Run v1 vs v2 across 2 models on 12 refund scenarios and compare accuracy, p50 latency, and INR cost.</p>
+  </a>
+  <div class="hub-card">
+    <div class="hub-kicker">Bonus &middot; FastMCP</div>
+    <h2>MCP Endpoint (<span class="mono">/mcp</span>)</h2>
+    <p>Streamable HTTP &amp; stdio tools (<span class="mono">top_spender</span>, <span class="mono">spend_by_team</span>, <span class="mono">provider_health</span>) authenticated via Bearer <span class="mono">ADMIN_TOKEN</span>.</p>
+  </div>
+</section>
+{% endblock %}
+
+{% block extra_scripts %}
+<script>
+  (async function () {
+    try {
+      var res = await fetch("/health");
+      var d = await res.json();
+      var pg = document.getElementById("ctrl-pg-pill");
+      var rd = document.getElementById("ctrl-redis-pill");
+      if (pg) {
+        pg.textContent = "Postgres: " + (d.postgres || "unknown");
+        pg.className = "pill " + (d.postgres === "ok" ? "ok" : "err");
+      }
+      if (rd) {
+        rd.textContent = "Redis: " + (d.redis || "unknown");
+        rd.className = "pill " + (d.redis === "ok" ? "ok" : "err");
+      }
+    } catch (_e) {}
+  })();
+</script>
 {% endblock %}

@@ -43,10 +43,14 @@
     background: var(--surface);
     border: 1px solid var(--border);
     border-radius: 10px;
-    padding: 0.9rem 1rem;
+    padding: 0.95rem 1.05rem;
   }
-  .kpi .label { font-size: 0.78rem; color: var(--muted); font-weight: 600; text-transform: uppercase; }
-  .kpi .val { font-size: 1.35rem; font-weight: 700; margin-top: 0.2rem; }
+  .kpi {
+    border-top: 3px solid var(--border);
+  }
+  .kpi:first-child { border-top-color: var(--accent); }
+  .kpi .label { font-size: 0.74rem; color: var(--muted); font-weight: 700; text-transform: uppercase; letter-spacing: 0.03em; }
+  .kpi .val { font-size: 1.4rem; font-weight: 700; margin-top: 0.25rem; font-variant-numeric: tabular-nums; }
   .charts {
     display: grid;
     grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));
@@ -162,9 +166,23 @@
         type: "bar",
         data: {
           labels: spendLabels,
-          datasets: [{ label: "Spend (INR)", data: spendValues, backgroundColor: "#dc2626" }]
+          datasets: [{
+            label: "Spend (INR)",
+            data: spendValues,
+            backgroundColor: "#dc2626",
+            borderRadius: 6,
+            maxBarThickness: 42
+          }]
         },
-        options: { responsive: true, maintainAspectRatio: false, scales: { y: { beginAtZero: true } } }
+        options: {
+          responsive: true,
+          maintainAspectRatio: false,
+          plugins: { legend: { display: false } },
+          scales: {
+            y: { beginAtZero: true, grid: { color: "#e2e8f0" } },
+            x: { grid: { display: false } }
+          }
+        }
       });
     } else {
       spendChart.data.labels = spendLabels;
@@ -178,11 +196,32 @@
         data: {
           labels: timeLabels,
           datasets: [
-            { label: "Total Requests", data: reqCounts, borderColor: "#2563eb", tension: 0.25 },
-            { label: "Errors", data: errCounts, borderColor: "#dc2626", tension: 0.25 }
+            {
+              label: "Total Requests",
+              data: reqCounts,
+              borderColor: "#0f172a",
+              backgroundColor: "rgba(15, 23, 42, 0.08)",
+              fill: true,
+              tension: 0.25,
+              borderWidth: 2
+            },
+            {
+              label: "Errors",
+              data: errCounts,
+              borderColor: "#dc2626",
+              tension: 0.25,
+              borderWidth: 2
+            }
           ]
         },
-        options: { responsive: true, maintainAspectRatio: false, scales: { y: { beginAtZero: true } } }
+        options: {
+          responsive: true,
+          maintainAspectRatio: false,
+          scales: {
+            y: { beginAtZero: true, grid: { color: "#e2e8f0" } },
+            x: { grid: { display: false } }
+          }
+        }
       });
     } else {
       requestsChart.data.labels = timeLabels;

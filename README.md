@@ -101,6 +101,18 @@ When `EVAL_HOOKS_ENABLED=false`, both `/api/eval/*` endpoints return `404` and c
 
 ---
 
+## Test Logins & Demo Access
+
+| Surface | URL (Unified Host) | Access / Credentials |
+| --- | --- | --- |
+| **Gateway Portal & API Tester** | https://gateway-b09z.onrender.com/ | **Public (no login).** Paste a `tmt_` key or click **Create Temp Eval Key** (when `EVAL_HOOKS_ENABLED=true`). |
+| **Refund Resolution Agent** | https://gateway-b09z.onrender.com/agent | **Public (no login).** Try pre-filled scenarios like *"Order 1007 (50m late)"* to see gateway traces. |
+| **Admin UI (`/dashboard`, `/teams`, `/prompts`, `/evals`)** | https://gateway-b09z.onrender.com/login | Requires **`ADMIN_TOKEN`** (set via env var; [.env.example](file:///g:/gateway/.env.example) uses local placeholder `change-me` — no real secrets are committed). |
+| **Control JSON APIs & `/mcp`** | https://gateway-b09z.onrender.com/mcp | Send `Authorization: Bearer <ADMIN_TOKEN>`. |
+| **Gateway API (`POST /v1/chat/completions`)** | https://gateway-b09z.onrender.com/v1/chat/completions | Provision a temporary `tmt_...` API key via `POST /api/eval/team`. |
+
+---
+
 ## Running Locally
 
 1. **Copy environment template and fill keys:**
@@ -249,3 +261,16 @@ docker compose exec -T gateway python scripts/overhead_report.py --team <team_na
 2. **Second — Single `0.1 CPU` / `512 MB` container**: A single `uvicorn` worker saturates 0.1 CPU around ~10 req/s and risks OOM under 500 concurrent buffered/tool streams plus `worker/main.py` sharing the container.
 3. **Third — Worker drain rate & `worker` -> Postgres**: A single `XREADGROUP COUNT 100` consumer writing 100-row Postgres batches over Neon's `max_size=5` pool would fall behind at 800 req/s, backing up `traces` stream until `MAXLEN ~ 100000` starts evicting oldest traces.
 4. **Fourth — Upstream provider free RPM & Gemini Embeddings**: Real upstream keys hit `429` quickly under 10x traffic, tripping circuit breakers and falling back to error or cache-miss paths.
+
+---
+
+## AI Usage Log
+
+Built interactively across 16 incremental steps using an AI coding assistant (**Antigravity / Gemini**):
+
+| Area | How AI Assisted | Human Verification & Ownership |
+| --- | --- | --- |
+| **Architecture, Infra & Schema** | Drafted [migrations/](file:///g:/gateway/migrations/002_teams.sql), Render/Docker manifests, Neon/Upstash TLS pooling, and module separation. | Provisioned Neon, Upstash, and Render accounts; configured provider API keys and secrets; ran `smoke.sh` live. |
+| **Hot Path & Resilience** | Implemented OpenAI-compatible adapters, policy routing, Redis circuit breaker, RPM/INR budgets, PII Verhoeff/regex guardrails, JSON repair, and `pgvector` semantic cache. | Queried live provider catalogs to pick free tool-capable models and reviewed hot-path boundaries line by line. |
+| **Load Testing & Profiling** | Authored [loadtest/stream.js](file:///g:/gateway/loadtest/stream.js), [overhead_report.py](file:///g:/gateway/scripts/overhead_report.py), and hot-path optimizations (`async def init_request_context`, single Redis pipelines, `uvloop` + `httptools`). | Installed k6, executed local 50-VU and live Render 10-VU load tests, and verified before (`99.59 ms`) vs after (`44.24 ms`) traces. |
+| **Control UI, Agent & MCP** | Generated Jinja2/HTMX/Chart.js templates, Gateway Developer Portal (`gateway/portal.py`), refund agent loop, and read-only FastMCP server. | Tested live `/agent`, `/evals`, `/teams`, `/mcp` against deployed URLs and audited git history + docs for submission. |

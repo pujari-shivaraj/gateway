@@ -8,6 +8,7 @@ from fastapi.responses import JSONResponse
 from gateway.chat import router as chat_router
 from gateway.errors import register_error_handlers
 from gateway.eval_hooks import router as eval_hooks_router
+from gateway.portal import router as portal_router
 from gateway.providers.openai_compat import create_shared_http_client
 from scripts.migrate import run_migrations
 from shared.breaker import CircuitBreaker
@@ -47,6 +48,7 @@ app = FastAPI(
 register_error_handlers(app)
 app.include_router(eval_hooks_router)
 app.include_router(chat_router)
+app.include_router(portal_router)
 
 
 @app.get("/health")
